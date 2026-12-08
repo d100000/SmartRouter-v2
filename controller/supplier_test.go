@@ -126,7 +126,7 @@ func TestSupplierOnboardingUploadReviewAndClose(t *testing.T) {
 	const username = "supplier-flow"
 	adminToken := login(admin.Username, "enrollment-password")
 	provision := verify(adminToken, "enrollment-password", service.VerificationScopeSupplierProvision, service.SupplierProvisionContext{Username: username})
-	supplier := ok(http.MethodPost, "/api/suppliers/", adminToken, provision, gin.H{"name": "Workflow supplier", "username": username, "password": initialPassword, "max_channels": 1})
+	supplier := ok(http.MethodPost, "/api/suppliers/", adminToken, provision, gin.H{"name": "Workflow supplier", "username": username, "password": initialPassword, "max_channels": 2})
 	assert.Positive(t, supplier["user_id"])
 	users := ok(http.MethodGet, "/api/user/", adminToken, "", nil)
 	assert.Contains(t, fmt.Sprint(users["items"]), username)
@@ -206,10 +206,123 @@ func TestSupplierOnboardingUploadReviewAndClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	assert.EqualValues(t, 11, candidates[0].GetWeight())
+
+	// The administrator limits the groups this supplier may be published to.
+	api.PUT("/api/suppliers/:id", middleware.AdminAuth(), middleware.RequirePermission(authz.ChannelSensitiveWrite), SaveSupplierAccount)
+	supplierID, _ := supplier["id"].(string)
+	restrict := func(groups ...string) securityEnrollmentResponse {
+		t.Helper()
+		account, err := model.GetSupplierAccount(supplierID)
+		require.NoError(t, err)
+		manage := verify(adminToken, "enrollment-password", service.VerificationScopeSupplierManage, service.SupplierManageContext{SupplierID: supplierID, Version: account.Revision})
+		_, output := request(http.MethodPut, "/api/suppliers/"+supplierID, adminToken, manage, gin.H{"revision": account.Revision, "allowed_groups": groups})
+		return output
+	}
+	assert.False(t, restrict("missing-group").Success, "only configured groups can be selected")
+	assert.Contains(t, restrict("default").Message, "Change their routing first", "a published channel must not end up outside the selection")
+	require.True(t, restrict("vip").Success)
+	detail = ok(http.MethodGet, detailPath, adminToken, "", nil)
+	assert.Equal(t, []any{"vip"}, detail["allowed_groups"])
+	const groupRefused = "Select only groups this supplier may be published to."
+	routing["revision"], routing["groups"] = detail["publication_revision"], []string{"default", "vip"}
+	_, refusedRouting := request(http.MethodPut, detailPath+"/routing", adminToken, "", routing)
+	assert.Equal(t, groupRefused, refusedRouting.Message)
+	channel, err = model.GetChannelById(id, false)
+	require.NoError(t, err)
+	generalEdit := supplierTestRequest(http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"type":%d,"models":%q,"group":"default"}`, id, channel.Type, channel.Models), "", 0, func(c *gin.Context) {
+		c.Set("role", common.RoleRootUser)
+		UpdateChannel(c)
+	})
+	assert.Contains(t, generalEdit.Body.String(), groupRefused)
+	assert.ErrorContains(t, model.EditChannelByTag("supplier-draft-test", nil, nil, nil, common.GetPointer("default"), nil, nil, nil, nil), groupRefused)
+	candidates, err = model.GetSatisfiedChannelCandidates("default", "gpt-4o-mini", nil)
+	require.NoError(t, err)
+	assert.Empty(t, candidates, "a refused group change must not route the channel")
+
+	// With its groups named, the supplier publishes without an administrator:
+	// saving starts the test and a passed test goes live.
+	api.PUT("/api/supplier/channels/:id", middleware.SupplierAuth(), SaveSupplierChannel)
+	api.GET("/api/supplier/channels/:id", middleware.SupplierAuth(), GetSupplierChannel)
+	self := ok(http.MethodGet, "/api/supplier/self", token, "", nil)
+	assert.Equal(t, []any{"vip"}, self["supplier"].(map[string]any)["allowed_groups"])
+	goesLive := func(channelID int, version any) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			var draft model.SupplierChannelDraft
+			return model.DB.Select("status").First(&draft, "channel_id = ? AND version = ?", channelID, version).Error == nil && draft.Status == "validated"
+		}, 12*time.Second, 25*time.Millisecond, "a passed test must publish the supplier's own draft")
+	}
+	supplierPath := fmt.Sprintf("/api/supplier/channels/%d", id)
+	edit := gin.H{"name": "Self-published channel", "template_id": "1", "base_url": "https://1.1.1.1", "models": []string{"gpt-4o-mini"}, "groups": []string{"default"}, "version": version}
+	_, refusedEdit := request(http.MethodPut, supplierPath, token, "", edit)
+	assert.Equal(t, groupRefused, refusedEdit.Message)
+	delete(edit, "groups")
+	edited := ok(http.MethodPut, supplierPath, token, "", edit)
+	assert.Equal(t, "pending", edited["validation_status"])
+	goesLive(id, edited["version"])
+	candidates, err = model.GetSatisfiedChannelCandidates("vip", "gpt-4o-mini", nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	assert.Equal(t, "Self-published channel", candidates[0].Name)
+	assert.EqualValues(t, 11, candidates[0].GetWeight(), "the supplier's update keeps the administrator's weight")
+	own := ok(http.MethodGet, supplierPath, token, "", nil)
+	assert.Equal(t, "vip", own["group"])
+	assert.Nil(t, own["weight"], "routing weights stay with the administrator")
+	payload["name"] = "Self-service channel"
+	created := upload()
+	assert.Equal(t, "pending", created["validation_status"])
+	createdID := int(created["id"].(float64))
+	goesLive(createdID, created["version"])
+	channel, err = model.GetChannelById(createdID, false)
+	require.NoError(t, err)
+	assert.True(t, channel.SupplierValidated)
+	assert.Equal(t, common.ChannelStatusEnabled, channel.Status)
+	assert.Equal(t, "vip", channel.Group, "a new channel takes every group the supplier may use")
+	candidates, err = model.GetSatisfiedChannelCandidates("vip", "gpt-4o-mini", nil)
+	require.NoError(t, err)
+	assert.Len(t, candidates, 2)
+
+	// The supplier pauses, resumes and ranks its own published channels only.
+	api.POST("/api/supplier/channels/:id/status", middleware.SupplierAuth(), SetSupplierChannelPaused)
+	api.PUT("/api/supplier/channels/:id/priority", middleware.SupplierAuth(), SetSupplierChannelPriority)
+	paused := ok(http.MethodPost, supplierPath+"/status", token, "", gin.H{"paused": true})
+	assert.Equal(t, true, paused["paused"])
+	assert.Equal(t, "paused", paused["status"])
+	channel, err = model.GetChannelById(id, false)
+	require.NoError(t, err)
+	assert.Equal(t, common.ChannelStatusEnabled, channel.Status, "a pause leaves the administrator's status alone")
+	assert.False(t, model.SupplierChannelAvailable(channel), "a paused channel takes no requests")
+	resumed := ok(http.MethodPost, supplierPath+"/status", token, "", gin.H{"paused": false})
+	assert.Equal(t, false, resumed["paused"])
+	ranked := ok(http.MethodPut, supplierPath+"/priority", token, "", gin.H{"priority": 7})
+	assert.EqualValues(t, 7, ranked["priority"])
+	channel, err = model.GetChannelById(id, false)
+	require.NoError(t, err)
+	assert.True(t, model.SupplierChannelAvailable(channel))
+	assert.EqualValues(t, 7, channel.SupplierPriority)
+	assert.Equal(t, "vip", channel.Group)
+	assert.EqualValues(t, 11, channel.GetWeight(), "a priority change keeps the published groups and weight")
+	_, outOfRange := request(http.MethodPut, supplierPath+"/priority", token, "", gin.H{"priority": 1001})
+	assert.False(t, outOfRange.Success)
+	platform := model.Channel{Name: "Platform channel", Key: "platform-key", Status: common.ChannelStatusEnabled, Models: "platform-model", Group: "vip"}
+	require.NoError(t, platform.Insert())
+	for _, other := range []int{platform.Id, int(discarded["id"].(float64))} {
+		otherPath := fmt.Sprintf("/api/supplier/channels/%d", other)
+		_, refusedPause := request(http.MethodPost, otherPath+"/status", token, "", gin.H{"paused": true})
+		assert.False(t, refusedPause.Success, "channel %d is not a published channel of this supplier", other)
+		_, refusedPriority := request(http.MethodPut, otherPath+"/priority", token, "", gin.H{"priority": 7})
+		assert.False(t, refusedPriority.Success, "channel %d is not a published channel of this supplier", other)
+		var untouched model.Channel
+		require.NoError(t, model.DB.Select("supplier_paused", "supplier_priority").First(&untouched, other).Error)
+		assert.False(t, untouched.SupplierPaused)
+		assert.Zero(t, untouched.SupplierPriority)
+	}
+
 	request(http.MethodPost, statusPath, adminToken, "", gin.H{"status": common.ChannelStatusManuallyDisabled})
 	candidates, err = model.GetSatisfiedChannelCandidates("vip", "gpt-4o-mini", nil)
 	require.NoError(t, err)
-	assert.Empty(t, candidates)
+	require.Len(t, candidates, 1, "only the disabled channel leaves routing")
+	assert.Equal(t, createdID, candidates[0].Id)
 }
 
 func TestChannelRPMListMatchesAdmissionWindow(t *testing.T) {

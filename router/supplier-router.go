@@ -16,6 +16,8 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	supplier.POST("/channels", middleware.CriticalRateLimit(), controller.SaveSupplierChannel)
 	supplier.PUT("/channels/:id", middleware.CriticalRateLimit(), controller.SaveSupplierChannel)
 	supplier.POST("/channels/:id/test", middleware.CriticalRateLimit(), controller.TestSupplierChannel)
+	supplier.POST("/channels/:id/status", controller.SetSupplierChannelPaused)
+	supplier.PUT("/channels/:id/priority", controller.SetSupplierChannelPriority)
 	supplier.GET("/channels/:id/limits", controller.GetSupplierChannelLimits)
 	supplier.GET("/channels/:id/budget-events", controller.GetSupplierBudgetEvents)
 	supplier.GET("/channels/:id/limit-events", controller.GetSupplierLimitEvents)

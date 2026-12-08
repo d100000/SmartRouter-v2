@@ -32,6 +32,7 @@ import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -243,6 +244,12 @@ function AdminSupplierChannelDetails(props: {
             <dd>{channel.group || '—'}</dd>
           </div>
           <div>
+            <dt className='text-muted-foreground'>{t('Publishable groups')}</dt>
+            <dd className='break-all'>
+              {channel.allowed_groups?.join(', ') || t('All Groups')}
+            </dd>
+          </div>
+          <div>
             <dt className='text-muted-foreground'>{t('Published models')}</dt>
             <dd className='break-all'>
               {channel.live_models?.join(', ') || '—'}
@@ -317,11 +324,23 @@ function SupplierRoutingEditor(props: {
     ? t('Review and publish')
     : t('Channel routing details')
   const testedModels = channel.tested_models ?? []
+  const allowedGroups = channel.allowed_groups ?? []
+  const restricted = allowedGroups.length > 0
+  let selectedGroups = channel.group?.split(',').filter(Boolean) ?? []
+  if (restricted) {
+    selectedGroups = selectedGroups.filter((group) =>
+      allowedGroups.includes(group)
+    )
+    // A single publishable group leaves nothing to choose.
+    if (selectedGroups.length === 0 && allowedGroups.length === 1) {
+      selectedGroups = allowedGroups
+    }
+  }
   const form = useForm<z.infer<typeof schema>>({
     resolver: zodResolver(schema),
     defaultValues: {
       models: testedModels,
-      groups: channel.group?.split(',').filter(Boolean) ?? [],
+      groups: selectedGroups,
       priority: String(channel.priority ?? 0),
       weight: String(channel.channel_weight ?? 0),
     },
@@ -394,10 +413,12 @@ function SupplierRoutingEditor(props: {
                   <FormControl>
                     <MultiSelect
                       aria-label={t('Groups')}
-                      options={(groups.data?.data ?? []).map((group) => ({
-                        value: group,
-                        label: group,
-                      }))}
+                      options={(groups.data?.data ?? [])
+                        .filter(
+                          (group) =>
+                            !restricted || allowedGroups.includes(group)
+                        )
+                        .map((group) => ({ value: group, label: group }))}
                       selected={field.value}
                       onChange={field.onChange}
                       disabled={
@@ -405,6 +426,13 @@ function SupplierRoutingEditor(props: {
                       }
                     />
                   </FormControl>
+                  {restricted && (
+                    <FormDescription>
+                      {t(
+                        'Only the publishable groups set for this supplier can be selected.'
+                      )}
+                    </FormDescription>
+                  )}
                   <FormMessage />
                 </FormItem>
               )}
@@ -460,6 +488,11 @@ function SupplierRoutingEditor(props: {
                 />
               ))}
             </div>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Priority and weight rank this channel among the channels of the same supplier.'
+              )}
+            </p>
             <div className='flex justify-end gap-2'>
               <Button
                 type='button'

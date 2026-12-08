@@ -249,6 +249,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/supplier/channels":                  accessTokenSessionRule,
 	"PUT /api/supplier/channels/:id":               accessTokenSessionRule,
 	"POST /api/supplier/channels/:id/test":         accessTokenSessionRule,
+	"POST /api/supplier/channels/:id/status":       accessTokenSessionRule,
+	"PUT /api/supplier/channels/:id/priority":      accessTokenSessionRule,
 	"GET /api/supplier/channels/:id/limits":        accessTokenSessionRule,
 	"GET /api/supplier/channels/:id/budget-events": accessTokenSessionRule,
 	"GET /api/supplier/channels/:id/limit-events":  accessTokenSessionRule,

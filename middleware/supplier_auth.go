@@ -6,6 +6,7 @@ func supplierDashboardRouteAllowed(method, path string) bool {
 	switch method + " " + path {
 	case "GET /api/supplier/self", "GET /api/supplier/channels", "GET /api/supplier/channels/:id",
 		"POST /api/supplier/channels", "PUT /api/supplier/channels/:id", "POST /api/supplier/channels/:id/test",
+		"POST /api/supplier/channels/:id/status", "PUT /api/supplier/channels/:id/priority",
 		"GET /api/supplier/channels/:id/limits", "GET /api/supplier/channels/:id/budget-events", "GET /api/supplier/channels/:id/limit-events",
 		"GET /api/supplier/overview", "GET /api/supplier/logs", "GET /api/supplier/logs/export",
 		"GET /api/user/self", "PUT /api/user/self", "PUT /api/user/setting",

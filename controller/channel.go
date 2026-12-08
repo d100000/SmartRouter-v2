@@ -1396,6 +1396,14 @@ func UpdateChannel(c *gin.Context) {
 			common.ApiErrorT(c, "Use the supplier channel editor to change validated connection settings")
 			return
 		}
+		// The supplier's group restriction also binds this general editor.
+		if _, supplied := requestData["group"]; supplied && channel.Group != originChannel.Group {
+			account, err := model.GetSupplierAccount(originChannel.OwnerSupplierID)
+			if err != nil || !account.AllowsGroups(channel.GetGroups()) {
+				common.ApiErrorT(c, "Select only groups this supplier may be published to.")
+				return
+			}
+		}
 	}
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]

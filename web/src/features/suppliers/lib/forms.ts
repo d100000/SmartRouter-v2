@@ -23,6 +23,10 @@ import {
   SUPPLIER_PASSWORD_MIN_LENGTH,
 } from '@/lib/password-policy'
 
+// Group names are stored as one comma-separated value of at most 64 bytes.
+const groupNamesFit = (value: string[]) =>
+  new TextEncoder().encode(value.join(',')).length <= 64
+
 export const supplierChannelSchema = z.object({
   name: z.string().trim().min(1, 'Name is required').max(100),
   template_id: z.string().min(1, 'Select a channel template'),
@@ -42,6 +46,9 @@ export const supplierChannelSchema = z.object({
     }, 'supplier upstream requires an HTTPS URL without credentials or query parameters'),
   key: z.string(),
   models: z.array(z.string()).min(1, 'Select at least one model'),
+  groups: z
+    .array(z.string())
+    .refine(groupNamesFit, 'Selected group names are too long'),
   remark: z
     .string()
     .refine(
@@ -64,8 +71,10 @@ export const supplierAccountSchema = z
     password: z.string(),
     allowed_types: z.array(z.string()),
     allowed_models: z.array(z.string()),
+    allowed_groups: z.array(z.string()),
     allow_all_templates: z.boolean(),
     allow_all_models: z.boolean(),
+    allow_all_groups: z.boolean(),
     max_channels: positive.refine(
       (value) => Number(value) <= 10000,
       'Enter a valid number'
@@ -131,6 +140,13 @@ export const supplierAccountSchema = z
         message: 'Select at least one model',
       })
     }
+    if (!values.allow_all_groups && !values.allowed_groups.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['allowed_groups'],
+        message: 'Select at least one group',
+      })
+    }
   })
 
 export const supplierAccountCredentialsSchema = z.object({
@@ -146,10 +162,7 @@ export const supplierRoutingSchema = z.object({
   groups: z
     .array(z.string())
     .min(1, 'Select at least one group')
-    .refine(
-      (value) => new TextEncoder().encode(value.join(',')).length <= 64,
-      'Selected group names are too long'
-    ),
+    .refine(groupNamesFit, 'Selected group names are too long'),
   priority: z
     .string()
     .regex(/^-?\d+$/, 'Enter a whole number')
@@ -161,4 +174,8 @@ export const supplierRoutingSchema = z.object({
     .string()
     .regex(/^\d+$/, 'Enter a valid number')
     .refine((value) => Number(value) <= 1000, 'Enter a valid number'),
+})
+
+export const supplierPrioritySchema = supplierRoutingSchema.pick({
+  priority: true,
 })

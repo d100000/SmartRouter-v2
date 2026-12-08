@@ -80,6 +80,7 @@ export function SupplierWorkspace() {
                 <SupplyChannelList
                   mode='supplier'
                   templates={self.data.templates}
+                  groups={self.data.supplier.allowed_groups}
                 />
               </TabsContent>
               <TabsContent value='overview'>

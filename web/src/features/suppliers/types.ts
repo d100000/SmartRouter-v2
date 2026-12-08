@@ -50,6 +50,9 @@ export interface SupplierAccount {
   supply_enabled: boolean
   allow_all_templates?: boolean
   allow_all_models?: boolean
+  /** False when the supplier may only be published to `allowed_groups`. */
+  allow_all_groups?: boolean
+  allowed_groups?: string[]
   login_enabled: boolean
   allowed_types: number[]
   allowed_templates?: string[]
@@ -65,7 +68,11 @@ export interface SupplierAccount {
   max_input_tokens?: number
 }
 export interface SupplierSelf {
-  supplier: Pick<SupplierAccount, 'id' | 'name' | 'supply_enabled'>
+  /** `allowed_groups` is empty when an administrator publishes the channels. */
+  supplier: Pick<
+    SupplierAccount,
+    'id' | 'name' | 'supply_enabled' | 'allowed_groups'
+  >
   templates: SupplierTemplate[]
 }
 export interface SupplyChannel {
@@ -88,6 +95,10 @@ export interface SupplyChannel {
   tested_models?: string[]
   live_models?: string[]
   publication_revision?: string
+  /** Groups the owning supplier may be published to; absent means any group. */
+  allowed_groups?: string[]
+  /** Groups the supplier chose for the version that is not published yet. */
+  publish_groups?: string[]
   test_only?: boolean
   channel_weight?: number
   validation_status: string
@@ -133,6 +144,8 @@ export interface SupplyChannelUpdate {
   base_url: string
   key?: string
   models: string[]
+  /** Chosen by a supplier whose account names its groups; omitted otherwise. */
+  groups?: string[]
   remark: string
   version?: number
 }

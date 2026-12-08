@@ -545,7 +545,8 @@ func useChannelMatrixDatabase(t *testing.T, dialect string) {
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(2)
 	tables := []any{&Channel{}, &Ability{}, &SystemTask{}, &ChannelLimitConfig{}, &ChannelDailyBudget{}, &ChannelLimitAttempt{}, &ChannelLimitEvent{},
-		&UpstreamSupplier{}, &UpstreamCredential{}, &UpstreamCredentialVersion{}, &ChannelCredentialBinding{}, &UpstreamCredentialFingerprintSecret{}}
+		&UpstreamSupplier{}, &UpstreamCredential{}, &UpstreamCredentialVersion{}, &ChannelCredentialBinding{}, &UpstreamCredentialFingerprintSecret{},
+		&SupplierAccount{}, &SupplierChannelDraft{}}
 	require.NoError(t, db.AutoMigrate(tables...))
 	previousDB, previousType, previousMemory := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
 	DB = db
@@ -703,6 +704,111 @@ func TestChannelWriteTransactionsDatabaseMatrix(t *testing.T) {
 				require.Len(t, abilities, 1)
 				assert.Equal(t, "new-model", abilities[0].Model)
 				assert.Equal(t, &priority, abilities[0].Priority)
+			})
+
+			t.Run("a supplier's group restriction binds every group write", func(t *testing.T) {
+				// Routing a supplier channel rebuilds its abilities from the protected key.
+				t.Setenv("SUPPLIER_CREDENTIAL_KEYS", `{"v1":"`+base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))+`"}`)
+				t.Setenv("SUPPLIER_CREDENTIAL_ACTIVE_KEY", "v1")
+				account := SupplierAccount{SupplierID: "supplier-groups", SupplyEnabled: true, Group: "default", MaxChannels: 5, PoolWeight: 1}
+				require.NoError(t, SaveSupplierAccount(&account, 0))
+				tag := "supplier-groups"
+				channel := Channel{Name: "supplier-groups", Key: "groups-key", Status: common.ChannelStatusEnabled, Models: "groups-model", Group: "default", Tag: &tag}
+				require.NoError(t, channel.Insert())
+				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"owner_supplier_id": account.SupplierID, "supplier_validated": true}).Error)
+				restrict := func(groups string) error {
+					changed := account
+					changed.AllowedGroups = groups
+					return DB.Transaction(func(tx *gorm.DB) error { return SaveSupplierAccount(&changed, account.Revision, tx) })
+				}
+				assert.ErrorContains(t, restrict(`["vip"]`), "Change their routing first")
+				var stored SupplierAccount
+				require.NoError(t, DB.First(&stored, "supplier_id = ?", account.SupplierID).Error)
+				assert.Empty(t, stored.AllowedGroups, "a refused narrowing is rolled back")
+				require.NoError(t, restrict(`["default"]`))
+
+				const refused = "Select only groups this supplier may be published to."
+				assert.EqualError(t, EditChannelByTag(tag, nil, nil, nil, common.GetPointer("default,vip"), nil, nil, nil, nil), refused)
+				require.NoError(t, EditChannelByTag(tag, nil, nil, nil, common.GetPointer("default"), nil, nil, nil, nil))
+				var current Channel
+				require.NoError(t, DB.First(&current, channel.Id).Error)
+				revision := SupplierChannelRevision(&current, &SupplierChannelDraft{})
+				assert.EqualError(t, UpdateSupplierChannelRouting(channel.Id, account.SupplierID, revision, SupplierChannelRouting{Groups: []string{"vip"}, Weight: 1}), refused)
+				require.NoError(t, UpdateSupplierChannelRouting(channel.Id, account.SupplierID, revision, SupplierChannelRouting{Groups: []string{"default"}, Weight: 7}))
+				require.NoError(t, DB.First(&current, channel.Id).Error)
+				assert.Equal(t, "default", current.Group)
+				assert.EqualValues(t, 7, current.GetWeight())
+			})
+
+			t.Run("a tested draft goes live in the groups its supplier chose", func(t *testing.T) {
+				t.Setenv("SUPPLIER_CREDENTIAL_KEYS", `{"v1":"`+base64.StdEncoding.EncodeToString([]byte("01234567890123456789012345678901"))+`"}`)
+				t.Setenv("SUPPLIER_CREDENTIAL_ACTIVE_KEY", "v1")
+				account := SupplierAccount{SupplierID: "supplier-self-publish", SupplyEnabled: true, AllowAllTemplates: true, AllowAllModels: true, AllowedGroups: `["default","vip"]`, Group: "default", MaxChannels: 5, PoolWeight: 1}
+				require.NoError(t, SaveSupplierAccount(&account, 0))
+				// Publication records the key under the supplier's procurement identity.
+				require.NoError(t, DB.Create(&UpstreamSupplier{ID: account.SupplierID, Name: "self-publish"}).Error)
+				secret, err := EncryptSupplierSecret(account.SupplierID, "self-publish-key")
+				require.NoError(t, err)
+				draft := SupplierChannelDraft{SupplierID: account.SupplierID, Type: constant.ChannelTypeOpenAI, Name: "self-publish", BaseURL: "https://upstream.example", Secret: secret, Models: "passed-model,failed-model", PublishGroups: "vip"}
+				channel, err := SaveSupplierChannelDraft(&draft, 1, 0)
+				require.NoError(t, err)
+				pass := func(version int64) {
+					require.NoError(t, DB.Model(&SupplierChannelDraft{}).Where("channel_id = ? AND version = ?", channel.Id, version).Updates(map[string]any{"status": SupplierDraftReady, "tested_models": "passed-model"}).Error)
+				}
+				live := func() Channel {
+					var stored Channel
+					require.NoError(t, DB.First(&stored, channel.Id).Error)
+					return stored
+				}
+
+				published, err := PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 1)
+				require.Error(t, err, "a draft that has not passed its test stays unpublished")
+				assert.False(t, published)
+				assert.False(t, live().SupplierValidated)
+
+				pass(1)
+				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 1)
+				require.NoError(t, err)
+				require.True(t, published)
+				stored := live()
+				assert.True(t, stored.SupplierValidated)
+				assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+				assert.Equal(t, "vip", stored.Group)
+				assert.Equal(t, "passed-model", stored.Models)
+				assert.Equal(t, "self-publish-key", stored.Key)
+				abilities := channelAbilities(t, channel.Id)
+				require.Len(t, abilities, 1)
+				assert.Equal(t, "vip", abilities[0].Group)
+				assert.Equal(t, "passed-model", abilities[0].Model)
+
+				// The administrator's weight survives the supplier's next version.
+				require.NoError(t, UpdateSupplierChannelRouting(channel.Id, account.SupplierID, SupplierChannelRevision(&stored, &SupplierChannelDraft{Status: "validated", TestedModels: "passed-model"}), SupplierChannelRouting{Groups: []string{"vip"}, Weight: 6}))
+				next := draft
+				next.Name, next.PublishGroups = "self-publish-2", "default"
+				_, err = SaveSupplierChannelDraft(&next, 1, 1)
+				require.NoError(t, err)
+				pass(2)
+				narrowed := account
+				narrowed.AllowedGroups = `["vip"]`
+				require.NoError(t, SaveSupplierAccount(&narrowed, account.Revision))
+				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 2)
+				assert.EqualError(t, err, "Select only groups this supplier may be published to.")
+				assert.False(t, published)
+				assert.Equal(t, "self-publish", live().Name, "a group the supplier lost is not published")
+
+				require.NoError(t, DB.Model(&SupplierChannelDraft{}).Where("channel_id = ? AND version = ?", channel.Id, 2).Update("publish_groups", "").Error)
+				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 2)
+				require.NoError(t, err)
+				assert.False(t, published, "a draft that names no groups waits for an administrator")
+
+				require.NoError(t, DB.Model(&SupplierChannelDraft{}).Where("channel_id = ? AND version = ?", channel.Id, 2).Update("publish_groups", "vip").Error)
+				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 2)
+				require.NoError(t, err)
+				require.True(t, published)
+				stored = live()
+				assert.Equal(t, "self-publish-2", stored.Name)
+				assert.Equal(t, "vip", stored.Group)
+				assert.EqualValues(t, 6, stored.GetWeight())
 			})
 
 			t.Run("a managed key status keeps a per-key change committed before it", func(t *testing.T) {

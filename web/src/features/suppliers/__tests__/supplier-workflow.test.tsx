@@ -159,6 +159,10 @@ it('opens the add supplier form with account fields and optional restrictions', 
   expect(screen.getByLabelText('Password', { selector: 'input' })).toBeVisible()
   expect(screen.queryByLabelText('Group')).not.toBeInTheDocument()
   expect(screen.queryByLabelText('Allowed models')).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('switch', { name: 'Allow publishing to all groups' })
+  ).toBeChecked()
+  expect(screen.queryByLabelText('Publishable groups')).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'Advanced Settings' }))
   expect(
     await screen.findByRole('switch', { name: 'Allow all supported templates' })
@@ -195,7 +199,12 @@ it('creates a supplier only after verification and keeps the form when verificat
         },
       }
     }
-    return { data: { success: true, data: [] } }
+    return {
+      data: {
+        success: true,
+        data: path === '/api/group/' ? ['default', 'vip'] : [],
+      },
+    }
   })
   const post = vi.spyOn(api, 'post').mockImplementation(async (path) => ({
     data: {
@@ -220,6 +229,14 @@ it('creates a supplier only after verification and keeps the form when verificat
     screen.getByLabelText('Password', { selector: 'input' }),
     'first-password-test'
   )
+  await user.click(
+    screen.getByRole('switch', { name: 'Allow publishing to all groups' })
+  )
+  await user.click(await screen.findByRole('button', { name: 'Save' }))
+  expect(await screen.findByText('Select at least one group')).toBeVisible()
+  await user.click(screen.getByLabelText('Publishable groups'))
+  await user.click(await screen.findByRole('option', { name: 'vip' }))
+  await user.keyboard('{Escape}')
   await user.click(await screen.findByRole('button', { name: 'Save' }))
   expect(
     await screen.findByLabelText('Password', { selector: 'input' })
@@ -257,6 +274,8 @@ it('creates a supplier only after verification and keeps the form when verificat
       password: 'first-password-test',
       allow_all_templates: true,
       allow_all_models: true,
+      allow_all_groups: false,
+      allowed_groups: ['vip'],
       allowed_templates: [],
       allowed_models: [],
       cost_ratio: null,
@@ -267,7 +286,7 @@ it('creates a supplier only after verification and keeps the form when verificat
   )
 })
 
-it.each(['/api/suppliers/templates', '/api/upstream-supplier'])(
+it.each(['/api/suppliers/templates', '/api/upstream-supplier', '/api/group/'])(
   'keeps the supplier draft and offers retry when %s returns HTTP 500',
   async (failedPath) => {
     const onInternalServerError = vi.fn()
@@ -295,6 +314,11 @@ it.each(['/api/suppliers/templates', '/api/upstream-supplier'])(
     if (failedPath === '/api/suppliers/templates') {
       await user.click(
         screen.getByRole('button', { name: 'Advanced Settings' })
+      )
+    }
+    if (failedPath === '/api/group/') {
+      await user.click(
+        screen.getByRole('switch', { name: 'Allow publishing to all groups' })
       )
     }
     await act(async () => {
@@ -343,6 +367,8 @@ it('edits an existing supplier channel without reading or resubmitting its crede
     screen.queryByLabelText('Supplier internal priority')
   ).not.toBeInTheDocument()
   expect(screen.queryByLabelText('TPM')).not.toBeInTheDocument()
+  // Without publishable groups an administrator still chooses the groups.
+  expect(screen.queryByLabelText('Groups')).not.toBeInTheDocument()
   await user.type(screen.getByLabelText('Remark'), 'New note')
   await user.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
@@ -351,7 +377,104 @@ it('edits an existing supplier channel without reading or resubmitting its crede
     expect.objectContaining({ remark: 'New note', version: 2, key: undefined }),
     undefined
   )
+  expect(put.mock.calls[0][1]).not.toHaveProperty('groups', expect.anything())
   expect(get).not.toHaveBeenCalled()
+})
+
+it('sends the groups a supplier chose among its publishable groups when it saves a channel', async () => {
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: channel },
+  })
+  const onClose = vi.fn()
+  const user = userEvent.setup()
+  withClient(
+    <ChannelEditor
+      channel={{ ...channel, group: 'vip' }}
+      templates={[{ id: '1', name: 'OpenAI', type: 1, models: ['model-a'] }]}
+      groups={['default', 'vip']}
+      onClose={onClose}
+    />
+  )
+  expect(
+    screen.getByText(
+      'Saving starts a test. Models that pass go live in the selected groups.'
+    )
+  ).toBeVisible()
+  await user.click(screen.getByLabelText('Groups'))
+  expect(await screen.findByRole('option', { name: 'vip' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  await user.click(screen.getByRole('option', { name: 'default' }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  expect(put).toHaveBeenCalledWith(
+    '/api/supplier/channels/9',
+    expect.objectContaining({ groups: ['vip', 'default'], version: 2 }),
+    undefined
+  )
+})
+
+it('keeps the channel form open when a supplier saves without any of its publishable groups', async () => {
+  const put = vi.spyOn(api, 'put')
+  const onClose = vi.fn()
+  const user = userEvent.setup()
+  withClient(
+    <ChannelEditor
+      channel={{ ...channel, publish_groups: ['vip'] }}
+      templates={[{ id: '1', name: 'OpenAI', type: 1, models: ['model-a'] }]}
+      groups={['vip']}
+      onClose={onClose}
+    />
+  )
+  await user.click(screen.getByLabelText('Groups'))
+  await user.click(await screen.findByRole('option', { name: 'vip' }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  expect(await screen.findByText('Select at least one group')).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
+it('preselects every publishable group when a supplier adds a channel from its workspace', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 7,
+    username: 'supplier',
+    role: 2,
+    supplier_id: 'supplier-a',
+  })
+  vi.spyOn(api, 'get').mockImplementation(async (path) => ({
+    data: {
+      success: true,
+      data:
+        path === '/api/supplier/self'
+          ? {
+              supplier: {
+                id: 'supplier-a',
+                name: 'Supplier A',
+                supply_enabled: true,
+                allowed_groups: ['default', 'vip'],
+              },
+              templates: [
+                { id: '1', name: 'OpenAI', type: 1, models: ['model-a'] },
+              ],
+            }
+          : { items: [], total: 0 },
+    },
+  }))
+  const user = userEvent.setup()
+  withClient(<SupplierWorkspace />)
+  await user.click(await screen.findByRole('button', { name: 'Add Channel' }))
+  await user.click(screen.getByLabelText('Groups'))
+  const options = await screen.findAllByRole('option')
+  expect(options.map((option) => option.textContent)).toEqual([
+    'default',
+    'vip',
+  ])
+  for (const option of options) {
+    expect(option).toHaveAttribute('aria-selected', 'true')
+  }
 })
 
 it('preserves a new channel draft when the initial channel list request fails', async () => {
@@ -607,7 +730,13 @@ it('viewer channels never expose write or key actions, and supplier channels use
   expect(
     (await screen.findAllByText('Supplier A channel')).length
   ).toBeGreaterThan(0)
-  for (const action of ['Submit update', 'Pause', 'Test', 'Add Channel']) {
+  for (const action of [
+    'Submit update',
+    'Pause',
+    'Set priority',
+    'Test',
+    'Add Channel',
+  ]) {
     expect(
       screen.queryByRole('button', { name: action })
     ).not.toBeInTheDocument()
@@ -676,6 +805,8 @@ it('serializes only authorized supplier settings fields', async () => {
     allowed_types: [1],
     allowed_templates: ['1', 'plugin:video'],
     allowed_models: ['a'],
+    allow_all_groups: false,
+    allowed_groups: ['vip'],
     group: 'default',
     max_channels: 20,
     cost_ratio: 1,
@@ -690,6 +821,11 @@ it('serializes only authorized supplier settings fields', async () => {
   expect(payload).not.toHaveProperty('username')
   expect(payload).not.toHaveProperty('login_enabled')
   expect(payload.allowed_templates).toEqual(['1', 'plugin:video'])
+  expect(payload).toMatchObject({
+    allow_all_groups: false,
+    allowed_groups: ['vip'],
+  })
+  expect(payload).not.toHaveProperty('group')
   expect(payload.max_input_tokens).toBe(16384)
   expect(post.mock.calls[0][2]).toMatchObject({
     headers: { 'X-Security-Proof': 'proof' },
@@ -1041,6 +1177,41 @@ it('publishes a tested supplier draft with the administrator’s group and weigh
   )
 })
 
+it('offers only the supplier’s publishable groups when publishing and preselects a single one', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, role: 100, username: 'root' })
+  vi.spyOn(api, 'get').mockImplementation(async (path) => ({
+    data: {
+      success: true,
+      data:
+        path === '/api/group/'
+          ? ['default', 'premium', 'vip']
+          : {
+              ...channel,
+              validation_status: 'ready_for_review',
+              has_validated_config: false,
+              publication_revision: 'server-revision',
+              tested_models: ['model-a'],
+              allowed_groups: ['premium'],
+            },
+    },
+  }))
+  const user = userEvent.setup()
+  withClient(<AdminSupplierChannelEditor channelId={9} onClose={vi.fn()} />)
+  await user.click(
+    await screen.findByRole('button', { name: 'Review and publish' })
+  )
+  expect(
+    screen.getByText(
+      'Only the publishable groups set for this supplier can be selected.'
+    )
+  ).toBeVisible()
+  await user.click(screen.getByLabelText('Groups'))
+  expect(
+    await screen.findByRole('option', { name: 'premium' })
+  ).toHaveAttribute('aria-selected', 'true')
+  expect(screen.getAllByRole('option')).toHaveLength(1)
+})
+
 it('shows passed tests as awaiting publication and gives suppliers only the submit and test actions', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
     data: {
@@ -1064,11 +1235,102 @@ it('shows passed tests as awaiting publication and gives suppliers only the subm
   expect(screen.getByRole('button', { name: 'Test' })).toBeEnabled()
   expect(screen.getByText('Test passed, awaiting publication')).toBeVisible()
   expect(screen.getByText('Not published')).toBeVisible()
-  for (const action of ['Copy Channel', 'Pause', 'Close draft', 'Publish']) {
+  // An unpublished channel takes no traffic, so it cannot be paused or ranked.
+  for (const action of [
+    'Copy Channel',
+    'Pause',
+    'Resume',
+    'Set priority',
+    'Close draft',
+    'Publish',
+  ]) {
     expect(
       screen.queryByRole('button', { name: action })
     ).not.toBeInTheDocument()
   }
+})
+
+it.each([
+  { paused: false, action: 'Pause', sent: true },
+  { paused: true, action: 'Resume', sent: false },
+])(
+  'sends paused=$sent when a supplier clicks $action on its published channel',
+  async (testCase) => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          items: [
+            { ...channel, paused: testCase.paused, has_validated_config: true },
+          ],
+          total: 1,
+        },
+      },
+    })
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { success: true, data: channel } })
+    const user = userEvent.setup()
+    withClient(<SupplyChannelList mode='supplier' templates={[]} />)
+    await user.click(
+      await screen.findByRole('button', { name: testCase.action })
+    )
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith('/api/supplier/channels/9/status', {
+        paused: testCase.sent,
+      })
+    )
+  }
+)
+
+it('saves the priority a supplier enters for its published channel', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: { items: [{ ...channel, has_validated_config: true }], total: 1 },
+    },
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true, data: channel } })
+  const user = userEvent.setup()
+  withClient(<SupplyChannelList mode='supplier' templates={[]} />)
+  await user.click(await screen.findByRole('button', { name: 'Set priority' }))
+  const input = screen.getByLabelText('Priority')
+  expect(input).toHaveValue('1')
+  await user.clear(input)
+  await user.type(input, '5')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith('/api/supplier/channels/9/priority', {
+      priority: 5,
+    })
+  )
+  await waitFor(() =>
+    expect(screen.queryByLabelText('Priority')).not.toBeInTheDocument()
+  )
+})
+
+it('keeps the priority dialog open without calling the server when the priority is out of range', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: { items: [{ ...channel, has_validated_config: true }], total: 1 },
+    },
+  })
+  const put = vi.spyOn(api, 'put')
+  const user = userEvent.setup()
+  withClient(<SupplyChannelList mode='supplier' templates={[]} />)
+  await user.click(await screen.findByRole('button', { name: 'Set priority' }))
+  const input = screen.getByLabelText('Priority')
+  await user.clear(input)
+  await user.type(input, '1001')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  expect(
+    await screen.findByText('Enter a whole number from -1000 to 1000')
+  ).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+  expect(input).toHaveValue('1001')
 })
 
 it('accepts optional output ceilings and zero procurement cost while enforcing API form bounds', () => {
@@ -1078,8 +1340,10 @@ it('accepts optional output ceilings and zero procurement cost while enforcing A
     password: '',
     allowed_types: [],
     allowed_models: [],
+    allowed_groups: [],
     allow_all_templates: true,
     allow_all_models: true,
+    allow_all_groups: true,
     max_channels: '20',
     cost_ratio: '0',
     pool_priority: '0',
@@ -1092,10 +1356,17 @@ it('accepts optional output ceilings and zero procurement cost while enforcing A
   expect(
     supplierAccountSchema.safeParse({ ...account, cost_ratio: '101' }).success
   ).toBe(false)
+  const restricted = { ...account, allow_all_groups: false }
+  expect(supplierAccountSchema.safeParse(restricted).success).toBe(false)
+  expect(
+    supplierAccountSchema.safeParse({ ...restricted, allowed_groups: ['vip'] })
+      .success
+  ).toBe(true)
   const values = {
     ...channel,
     template_id: '1',
     key: '',
+    groups: ['default', 'vip'],
     priority: '1000',
     rpm: '',
     tpm: '',
@@ -1103,6 +1374,7 @@ it('accepts optional output ceilings and zero procurement cost while enforcing A
   expect(supplierChannelSchema.safeParse(values).success).toBe(true)
   for (const invalid of [
     { remark: 'x'.repeat(256) },
+    { groups: ['g'.repeat(65)] },
     { base_url: 'https://example.com/?key=secret' },
     { base_url: 'https://user:password@example.com' },
   ]) {

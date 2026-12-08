@@ -58,7 +58,9 @@ import {
   useSecureVerification,
 } from '@/features/auth/secure-verification'
 import { getUpstreamSuppliers } from '@/features/channels/upstream-metadata-api'
+import { getGroups } from '@/features/users/api'
 import { SUPPLIER_PASSWORD_MIN_LENGTH } from '@/lib/password-policy'
+import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getSupplierTemplates, saveSupplier, supplyQueryKey } from '../api'
@@ -117,8 +119,10 @@ export function SupplierEditor(props: {
         supplier?.allowed_types.map(String) ??
         [],
       allowed_models: supplier?.allowed_models ?? [],
+      allowed_groups: supplier?.allowed_groups ?? [],
       allow_all_templates: supplier?.allow_all_templates ?? !supplier,
       allow_all_models: supplier?.allow_all_models ?? !supplier,
+      allow_all_groups: supplier?.allow_all_groups ?? true,
       max_channels: String(supplier?.max_channels ?? 20),
       cost_ratio:
         supplier?.cost_ratio == null ? '' : String(supplier.cost_ratio),
@@ -136,6 +140,18 @@ export function SupplierEditor(props: {
   })
   const allowAllTemplates = form.watch('allow_all_templates')
   const allowAllModels = form.watch('allow_all_models')
+  const allowAllGroups = form.watch('allow_all_groups')
+  const allowedGroups = form.watch('allowed_groups')
+  const groups = useQuery({
+    meta: { errorRedirect: false },
+    queryKey: ['groups'],
+    queryFn: async () => requireServerSuccess(await getGroups()),
+    enabled: !allowAllGroups,
+  })
+  // A selected group that was since removed stays visible so it can be cleared.
+  const groupOptions = [
+    ...new Set([...(groups.data?.data ?? []), ...allowedGroups]),
+  ].map((group) => ({ value: group, label: group }))
   const mutation = useMutation({
     mutationFn: async () => {
       const values = form.getValues()
@@ -167,6 +183,8 @@ export function SupplierEditor(props: {
           allow_all_templates: values.allow_all_templates,
           allow_all_models: values.allow_all_models,
           allowed_models: values.allow_all_models ? [] : values.allowed_models,
+          allow_all_groups: values.allow_all_groups,
+          allowed_groups: values.allow_all_groups ? [] : values.allowed_groups,
           allowed_templates: templateIds,
           allowed_types: templateIds
             .filter((id) => /^\d+$/.test(id))
@@ -336,6 +354,61 @@ export function SupplierEditor(props: {
                   )}
                 />
               </>
+            )}
+            <FormField
+              control={form.control}
+              name='allow_all_groups'
+              render={({ field }) => (
+                <FormItem>
+                  <div className='flex items-center justify-between'>
+                    <FormLabel>{t('Allow publishing to all groups')}</FormLabel>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                        disabled={mutation.isPending}
+                      />
+                    </FormControl>
+                  </div>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Turn off to limit the groups that channels from this supplier can be published to.'
+                    )}
+                  </p>
+                </FormItem>
+              )}
+            />
+            {!allowAllGroups && groups.isError && (
+              <ErrorState
+                className='min-h-0'
+                onRetry={() => void groups.refetch()}
+              />
+            )}
+            {!allowAllGroups && (
+              <FormField
+                control={form.control}
+                name='allowed_groups'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Publishable groups')}</FormLabel>
+                    <FormControl>
+                      <MultiSelect
+                        aria-label={t('Publishable groups')}
+                        options={groupOptions}
+                        selected={field.value}
+                        onChange={field.onChange}
+                        disabled={groups.isPending || mutation.isPending}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'The supplier publishes its own channels to these groups: each save is tested, and models that pass go live without an administrator.'
+                      )}
+                    </p>
+                  </FormItem>
+                )}
+              />
             )}
             <Collapsible open={advanced} onOpenChange={setAdvanced}>
               <CollapsibleTrigger

@@ -41,6 +41,7 @@ type SupplierAccount struct {
 	AllowedTemplates  string   `json:"-" gorm:"type:text"`
 	AllowedTypes      string   `json:"-" gorm:"type:text"`
 	AllowedModels     string   `json:"-" gorm:"type:text"`
+	AllowedGroups     string   `json:"-" gorm:"type:text"`
 	Group             string   `json:"group" gorm:"type:varchar(64)"`
 	MaxChannels       int      `json:"max_channels"`
 	MaxInputTokens    int64    `json:"max_input_tokens" gorm:"bigint"`
@@ -75,6 +76,9 @@ type SupplierChannelDraft struct {
 	ErrorCode    string `gorm:"type:varchar(64)"`
 	CreatedAt    int64  `gorm:"bigint"`
 	LeaseUntil   int64  `gorm:"bigint"`
+	// PublishGroups holds the groups the supplier chose for this version. Only
+	// a draft that names them is published without an administrator.
+	PublishGroups string `gorm:"type:varchar(64)"`
 }
 
 func (draft *SupplierChannelDraft) ValidationStatus() string {
@@ -119,6 +123,31 @@ func (account *SupplierAccount) Types() []int {
 
 func (account *SupplierAccount) Models() []string {
 	return strings.FieldsFunc(account.AllowedModels, func(r rune) bool { return r == ',' || r == '\n' })
+}
+
+// Groups lists the groups the supplier's channels may be published to, stored
+// as a JSON array in AllowedGroups. An empty list means no group restriction.
+func (account *SupplierAccount) Groups() []string {
+	values := []string{}
+	if account.AllowedGroups != "" {
+		_ = common.UnmarshalJsonStr(account.AllowedGroups, &values)
+	}
+	return values
+}
+
+// AllowsGroups reports whether a channel of this supplier may serve all of
+// the given groups. A stored restriction that cannot be read allows none.
+func (account *SupplierAccount) AllowsGroups(groups []string) bool {
+	if account.AllowedGroups == "" {
+		return true
+	}
+	allowed := account.Groups()
+	for _, group := range groups {
+		if !slices.Contains(allowed, group) {
+			return false
+		}
+	}
+	return true
 }
 
 // TemplateIDs preserves legacy numeric authorizations without granting every
@@ -219,7 +248,7 @@ func SaveSupplierAccount(account *SupplierAccount, expected int64, transactions 
 	if err := lockForUpdate(db).First(&previous, "supplier_id = ? AND revision = ?", account.SupplierID, expected).Error; err != nil {
 		return err
 	}
-	result := db.Model(&SupplierAccount{}).Where("supplier_id = ? AND revision = ?", account.SupplierID, expected).Select("supply_enabled", "allow_all_templates", "allow_all_models", "allowed_types", "allowed_templates", "allowed_models", "group", "max_channels", "max_input_tokens", "max_output_tokens", "cost_ratio", "pool_priority", "pool_weight", "pool_capacity", "revision", "updated_at").Updates(account)
+	result := db.Model(&SupplierAccount{}).Where("supplier_id = ? AND revision = ?", account.SupplierID, expected).Select("supply_enabled", "allow_all_templates", "allow_all_models", "allowed_types", "allowed_templates", "allowed_models", "allowed_groups", "group", "max_channels", "max_input_tokens", "max_output_tokens", "cost_ratio", "pool_priority", "pool_weight", "pool_capacity", "revision", "updated_at").Updates(account)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -232,6 +261,11 @@ func SaveSupplierAccount(account *SupplierAccount, expected int64, transactions 
 	}
 	for i := range channels {
 		channel := &channels[i]
+		// Narrowing the restriction never moves live traffic by itself: the
+		// administrator first takes the published channels out of those groups.
+		if channel.SupplierValidated && !account.AllowsGroups(channel.GetGroups()) {
+			return common.NewMessage("Published channels of this supplier use groups outside the selection. Change their routing first.")
+		}
 		if channel.CostRatio == nil || channel.CostVersionID == previous.DefaultCostVersionID() {
 			channel.CostRatio, channel.CostVersionID = account.CostRatio, account.DefaultCostVersionID()
 		}
@@ -249,7 +283,7 @@ func SaveSupplierAccount(account *SupplierAccount, expected int64, transactions 
 }
 
 // SaveSupplierChannelDraft leaves the published configuration available until
-// an administrator publishes the candidate.
+// the candidate is published.
 func SaveSupplierChannelDraft(draft *SupplierChannelDraft, userID int, expected int64, transactions ...*gorm.DB) (*Channel, error) {
 	db := DB
 	if len(transactions) > 0 {
@@ -433,6 +467,9 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 		if err := routing.Validate(); err != nil {
 			return err
 		}
+		if !account.AllowsGroups(routing.Groups) {
+			return common.NewMessage("Select only groups this supplier may be published to.")
+		}
 		testedModels := strings.Split(draft.TestedModels, ",")
 		for _, name := range models {
 			if !slices.Contains(testedModels, name) {
@@ -480,8 +517,43 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 	return err
 }
 
+// PublishTestedSupplierChannelDraft publishes a tested draft to the groups its
+// supplier chose, with every tested model and the channel's current priority
+// and weight. It reports false, and publishes nothing, for a draft that names
+// no groups or an account that no longer names the groups its supplier may
+// use: an administrator publishes those.
+func PublishTestedSupplierChannelDraft(channelID int, owner string, version int64) (bool, error) {
+	account, err := GetSupplierAccount(owner)
+	if err != nil {
+		return false, err
+	}
+	var channel Channel
+	if err := DB.Omit("key").First(&channel, "id = ? AND owner_supplier_id = ?", channelID, owner).Error; err != nil {
+		return false, err
+	}
+	var draft SupplierChannelDraft
+	if err := DB.First(&draft, "channel_id = ? AND supplier_id = ? AND version = ?", channelID, owner, version).Error; err != nil {
+		return false, err
+	}
+	if draft.PublishGroups == "" || len(account.Groups()) == 0 {
+		return false, nil
+	}
+	routing := SupplierChannelRouting{Groups: strings.Split(draft.PublishGroups, ","), Priority: channel.GetPriority(), Weight: uint(channel.GetWeight())}
+	// Publication checks the revision again under its locks, so a change made
+	// since these reads leaves the draft tested and unpublished.
+	if err := PublishSupplierChannelDraft(channelID, owner, version, SupplierChannelRevision(&channel, &draft), strings.Split(draft.TestedModels, ","), routing); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func UpdateSupplierChannelRouting(id int, owner, revision string, routing SupplierChannelRouting) error {
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// Publication locks the account before the channel; keep that order.
+		var account SupplierAccount
+		if err := lockForUpdate(tx).First(&account, "supplier_id = ?", owner).Error; err != nil {
+			return err
+		}
 		var channel Channel
 		if err := lockForUpdate(tx).First(&channel, "id = ? AND owner_supplier_id = ?", id, owner).Error; err != nil {
 			return err
@@ -496,6 +568,9 @@ func UpdateSupplierChannelRouting(id int, owner, revision string, routing Suppli
 		}
 		if err := routing.Validate(); err != nil {
 			return err
+		}
+		if !account.AllowsGroups(routing.Groups) {
+			return common.NewMessage("Select only groups this supplier may be published to.")
 		}
 		channel.Group, channel.Weight = strings.Join(routing.Groups, ","), &routing.Weight
 		channel.Priority, channel.SupplierPriority = &routing.Priority, routing.Priority

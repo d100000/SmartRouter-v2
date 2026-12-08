@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
@@ -55,6 +56,8 @@ type supplierChannelResponse struct {
 	Weight              int      `json:"weight,omitempty"`
 	ChannelWeight       int      `json:"channel_weight"`
 	Group               string   `json:"group,omitempty"`
+	AllowedGroups       []string `json:"allowed_groups,omitempty"`
+	PublishGroups       []string `json:"publish_groups,omitempty"`
 }
 
 type supplierAccountRequest struct {
@@ -69,6 +72,8 @@ type supplierAccountRequest struct {
 	AllowedTemplates  []string `json:"allowed_templates"`
 	AllowedTypes      []int    `json:"allowed_types"`
 	AllowedModels     []string `json:"allowed_models"`
+	AllowAllGroups    *bool    `json:"allow_all_groups"`
+	AllowedGroups     []string `json:"allowed_groups"`
 	Group             string   `json:"group"`
 	MaxChannels       int      `json:"max_channels"`
 	MaxInputTokens    int64    `json:"max_input_tokens"`
@@ -116,6 +121,7 @@ type supplierChannelRequest struct {
 	BaseURL    string   `json:"base_url"`
 	Key        string   `json:"key"`
 	Models     []string `json:"models"`
+	Groups     []string `json:"groups"`
 	Remark     string   `json:"remark"`
 	Version    int64    `json:"version"`
 }
@@ -213,6 +219,9 @@ func supplierChannelDTO(channel *model.Channel, draft *model.SupplierChannelDraf
 			if template, ok := service.SupplierTemplateByID(draft.Template()); ok {
 				result.Protocols, result.TPMApplicable = template.Protocols, template.TPMApplicable
 			}
+			if draft.PublishGroups != "" {
+				result.PublishGroups = strings.Split(draft.PublishGroups, ",")
+			}
 		}
 		if !result.HasValidatedConfig && draft.Status == model.SupplierDraftClosed {
 			result.Status = model.SupplierDraftClosed
@@ -237,6 +246,7 @@ func supplierChannelDTO(channel *model.Channel, draft *model.SupplierChannelDraf
 			result.BlockingReasons = append(result.BlockingReasons, "authorization_removed")
 		} else {
 			result.PlatformPriority, result.Weight = account.PoolPriority, account.PoolWeight
+			result.AllowedGroups = account.Groups()
 			if !account.SupplyEnabled {
 				result.Status = "supply_paused"
 				result.BlockingReasons = append(result.BlockingReasons, "supply_paused")
@@ -301,7 +311,7 @@ func GetSupplierSelf(c *gin.Context) {
 		}
 		templates = append(templates, template)
 	}
-	common.ApiSuccess(c, gin.H{"supplier": gin.H{"id": id, "name": supplier.Name, "supply_enabled": account.SupplyEnabled}, "templates": templates})
+	common.ApiSuccess(c, gin.H{"supplier": gin.H{"id": id, "name": supplier.Name, "supply_enabled": account.SupplyEnabled, "allowed_groups": account.Groups()}, "templates": templates})
 }
 
 func ListSupplierChannels(c *gin.Context) {
@@ -355,8 +365,12 @@ func ListSupplierChannels(c *gin.Context) {
 			}
 		}
 		if c.GetInt("role") == common.RoleSupplierUser {
-			item.Priority, item.PlatformPriority, item.Weight, item.ChannelWeight, item.Group = 0, 0, 0, 0, ""
-			item.PublicationRevision = ""
+			// A supplier ranks its own channels; the platform's routing values stay hidden.
+			item.PlatformPriority, item.Weight, item.ChannelWeight, item.PublicationRevision = 0, 0, 0, ""
+			// A supplier sees groups only when the administrator named the ones it may use.
+			if len(item.AllowedGroups) == 0 {
+				item.Group, item.PublishGroups = "", nil
+			}
 		}
 		items = append(items, item)
 	}
@@ -391,8 +405,12 @@ func GetSupplierChannel(c *gin.Context) {
 		}
 	}
 	if c.GetInt("role") == common.RoleSupplierUser {
-		item.Priority, item.PlatformPriority, item.Weight, item.ChannelWeight, item.Group = 0, 0, 0, 0, ""
-		item.PublicationRevision = ""
+		// A supplier ranks its own channels; the platform's routing values stay hidden.
+		item.PlatformPriority, item.Weight, item.ChannelWeight, item.PublicationRevision = 0, 0, 0, ""
+		// A supplier sees groups only when the administrator named the ones it may use.
+		if len(item.AllowedGroups) == 0 {
+			item.Group, item.PublishGroups = "", nil
+		}
 	}
 	common.ApiSuccess(c, item)
 }
@@ -403,7 +421,7 @@ func SaveSupplierChannel(c *gin.Context) {
 		return
 	}
 	var request supplierChannelRequest
-	if !decodeSupplierRequest(c, &request, "name", "template_id", "base_url", "key", "models", "remark", "version") {
+	if !decodeSupplierRequest(c, &request, "name", "template_id", "base_url", "key", "models", "groups", "remark", "version") {
 		return
 	}
 	owner := c.GetString("supplier_id")
@@ -442,6 +460,26 @@ func SaveSupplierChannel(c *gin.Context) {
 		return
 	}
 	draft := model.SupplierChannelDraft{TemplateID: request.TemplateID, SupplierID: owner, Type: template.Type, Name: strings.TrimSpace(request.Name), BaseURL: request.BaseURL, Models: strings.Join(request.Models, ","), Remark: request.Remark}
+	// A supplier whose account names its groups chooses among them, and the
+	// draft carrying that choice is published once its test passes. Without a
+	// choice an update keeps the published groups and a new channel takes all.
+	if c.GetInt("role") == common.RoleSupplierUser && len(account.Groups()) > 0 {
+		groups := request.Groups
+		if len(groups) == 0 && origin != nil && origin.SupplierValidated {
+			groups = origin.GetGroups()
+		}
+		if len(groups) == 0 {
+			groups = account.Groups()
+		}
+		if (model.SupplierChannelRouting{Groups: groups}).Validate() != nil || !account.AllowsGroups(groups) {
+			common.ApiErrorT(c, "Select only groups this supplier may be published to.")
+			return
+		}
+		draft.PublishGroups = strings.Join(groups, ",")
+	} else if len(request.Groups) > 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	sensitive := true
 	if origin != nil {
 		draft.ChannelID = origin.Id
@@ -512,7 +550,18 @@ func SaveSupplierChannel(c *gin.Context) {
 		return
 	}
 	recordManageAudit(c, "supplier.channel.save", map[string]any{"id": channel.Id, "supplier_id": owner, "version": channel.SupplierVersion})
-	common.ApiSuccess(c, gin.H{"id": channel.Id, "version": channel.SupplierVersion, "validation_status": draft.ValidationStatus()})
+	validation := draft.ValidationStatus()
+	if draft.PublishGroups != "" {
+		// Publication follows a passed test, so the test starts with the save.
+		// A draft that could not be queued stays saved for a manual test.
+		if status, err := model.QueueSupplierChannelValidation(channel.Id, owner, channel.SupplierVersion); err == nil {
+			validation = status
+			if status == "pending" {
+				go validateSupplierChannelDraft(channel.Id, owner, channel.SupplierVersion, c.GetInt("id"))
+			}
+		}
+	}
+	common.ApiSuccess(c, gin.H{"id": channel.Id, "version": channel.SupplierVersion, "validation_status": validation})
 }
 
 func PublishSupplierChannel(c *gin.Context) {
@@ -593,6 +642,70 @@ func UpdateSupplierChannelRouting(c *gin.Context) {
 	model.InitChannelCache()
 	closeSupplierWebSocketsForRemovedGroups(channel, request.Groups)
 	recordManageAudit(c, "supplier.channel.routing", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "groups": request.Groups, "priority": request.Priority, "weight": request.Weight})
+	GetSupplierChannel(c)
+}
+
+// SetSupplierChannelPaused stops or resumes traffic to a supplier's own
+// published channel. Resuming never enables a channel that an administrator or
+// a health check disabled.
+func SetSupplierChannelPaused(c *gin.Context) {
+	channel, ok := supplierChannelForRequest(c, false)
+	if !ok {
+		return
+	}
+	var request struct {
+		Paused bool `json:"paused"`
+	}
+	if !decodeSupplierRequest(c, &request, "paused") {
+		return
+	}
+	if !channel.SupplierValidated {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := model.DB.Model(&model.Channel{}).Where("id = ? AND owner_supplier_id = ?", channel.Id, channel.OwnerSupplierID).UpdateColumn("supplier_paused", request.Paused).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	model.InitChannelCache()
+	model.BumpSyncTopic(model.SyncTopicChannels)
+	if request.Paused {
+		service.CloseActiveWebSocketsForChannel(channel.Id, service.ChannelDisabledCloseReason)
+	}
+	recordManageAudit(c, "supplier.channel.pause", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "paused": request.Paused})
+	GetSupplierChannel(c)
+}
+
+// SetSupplierChannelPriority lets a supplier rank its own published channels.
+// Groups and weight stay as published.
+func SetSupplierChannelPriority(c *gin.Context) {
+	channel, ok := supplierChannelForRequest(c, false)
+	if !ok {
+		return
+	}
+	var request struct {
+		Priority int64 `json:"priority"`
+	}
+	if !decodeSupplierRequest(c, &request, "priority") {
+		return
+	}
+	// An unpublished channel has no groups, so it fails this validation too.
+	routing := model.SupplierChannelRouting{Groups: channel.GetGroups(), Priority: request.Priority, Weight: uint(channel.GetWeight())}
+	if err := routing.Validate(); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var draft model.SupplierChannelDraft
+	if err := model.DB.First(&draft, "channel_id = ? AND supplier_id = ? AND version = ?", channel.Id, channel.OwnerSupplierID, channel.SupplierVersion).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.UpdateSupplierChannelRouting(channel.Id, channel.OwnerSupplierID, model.SupplierChannelRevision(channel, &draft), routing); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	model.InitChannelCache()
+	recordManageAudit(c, "supplier.channel.priority", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "priority": request.Priority})
 	GetSupplierChannel(c)
 }
 
@@ -877,7 +990,7 @@ func ListSupplierAccounts(c *gin.Context) {
 		_ = model.DB.First(&supplier, "id = ?", account.SupplierID).Error
 		var user model.User
 		_ = model.DB.Select("id", "username", "status").Where("supplier_id = ?", account.SupplierID).First(&user).Error
-		items = append(items, gin.H{"id": account.SupplierID, "name": supplier.Name, "revision": account.Revision, "user_id": user.Id, "username": user.Username, "login_enabled": user.Status == common.UserStatusEnabled, "supply_enabled": account.SupplyEnabled, "allowed_types": account.Types(), "allowed_templates": account.TemplateIDs(), "allowed_models": account.Models(), "allow_all_templates": account.AllowAllTemplates, "allow_all_models": account.AllowAllModels, "group": account.Group, "max_channels": account.MaxChannels, "max_output_tokens": account.MaxOutputTokens, "max_input_tokens": account.MaxInputTokens, "cost_ratio": account.CostRatio, "pool_priority": account.PoolPriority, "pool_weight": account.PoolWeight, "pool_capacity": account.PoolCapacity})
+		items = append(items, gin.H{"id": account.SupplierID, "name": supplier.Name, "revision": account.Revision, "user_id": user.Id, "username": user.Username, "login_enabled": user.Status == common.UserStatusEnabled, "supply_enabled": account.SupplyEnabled, "allowed_types": account.Types(), "allowed_templates": account.TemplateIDs(), "allowed_models": account.Models(), "allow_all_templates": account.AllowAllTemplates, "allow_all_models": account.AllowAllModels, "allow_all_groups": account.AllowedGroups == "", "allowed_groups": account.Groups(), "group": account.Group, "max_channels": account.MaxChannels, "max_output_tokens": account.MaxOutputTokens, "max_input_tokens": account.MaxInputTokens, "cost_ratio": account.CostRatio, "pool_priority": account.PoolPriority, "pool_weight": account.PoolWeight, "pool_capacity": account.PoolCapacity})
 	}
 	common.ApiSuccess(c, gin.H{"items": items, "total": len(items)})
 }
@@ -904,7 +1017,7 @@ func SaveSupplierAccount(c *gin.Context) {
 			request.PoolPriority, request.PoolWeight, request.PoolCapacity = previous.PoolPriority, previous.PoolWeight, previous.PoolCapacity
 		}
 	}
-	if !decodeSupplierRequest(c, &request, "name", "revision", "user_id", "username", "password", "supply_enabled", "allowed_types", "allowed_templates", "allowed_models", "allow_all_templates", "allow_all_models", "group", "max_channels", "max_input_tokens", "max_output_tokens", "cost_ratio", "pool_priority", "pool_weight", "pool_capacity") {
+	if !decodeSupplierRequest(c, &request, "name", "revision", "user_id", "username", "password", "supply_enabled", "allowed_types", "allowed_templates", "allowed_models", "allow_all_templates", "allow_all_models", "allow_all_groups", "allowed_groups", "group", "max_channels", "max_input_tokens", "max_output_tokens", "cost_ratio", "pool_priority", "pool_weight", "pool_capacity") {
 		return
 	}
 	provision := request.Username != "" || request.Password != ""
@@ -1005,6 +1118,33 @@ func SaveSupplierAccount(c *gin.Context) {
 			return
 		}
 	}
+	// A request that leaves both group fields out keeps the stored restriction.
+	previousGroups := previous.Groups()
+	groups := request.AllowedGroups
+	if groups == nil {
+		groups = previousGroups
+	}
+	if request.AllowAllGroups != nil && *request.AllowAllGroups {
+		groups = nil
+	} else if (request.AllowAllGroups != nil || request.AllowedGroups != nil) && len(groups) == 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if len(groups) > 100 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	for i, group := range groups {
+		if slices.Contains(groups[:i], group) || !ratio_setting.ContainsGroupRatio(group) && !slices.Contains(previousGroups, group) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
+	allowedGroups := ""
+	if len(groups) > 0 {
+		groupsJSON, _ := common.Marshal(groups)
+		allowedGroups = string(groupsJSON)
+	}
 
 	var authorization *model.AuthFlowAuthorization
 	if provision {
@@ -1026,7 +1166,7 @@ func SaveSupplierAccount(c *gin.Context) {
 	account := model.SupplierAccount{
 		SupplierID: id, SupplyEnabled: request.SupplyEnabled, AllowAllTemplates: allowAllTemplates, AllowAllModels: allowAllModels,
 		AllowedTypes: string(typesJSON), AllowedTemplates: string(templatesJSON), AllowedModels: strings.Join(models, ","),
-		Group: request.Group, MaxChannels: request.MaxChannels, MaxOutputTokens: request.MaxOutputTokens,
+		AllowedGroups: allowedGroups, Group: request.Group, MaxChannels: request.MaxChannels, MaxOutputTokens: request.MaxOutputTokens,
 		MaxInputTokens: request.MaxInputTokens, CostRatio: request.CostRatio, PoolPriority: request.PoolPriority,
 		PoolWeight: request.PoolWeight, PoolCapacity: request.PoolCapacity,
 	}
@@ -1549,8 +1689,25 @@ func validateSupplierChannelDraft(id int, owner string, version int64, userID in
 			}
 		}
 	}()
+	// The probe rewrites channel; publication compares with the live groups.
+	live := channel
 	defer func() {
-		_ = model.DB.Model(&model.SupplierChannelDraft{}).Where("channel_id = ? AND version = ? AND status = ? AND test_token = ? AND lease_until > ?", id, version, model.SupplierDraftTesting, testToken, time.Now().Unix()).Updates(map[string]any{"status": status, "error_code": status, "tested_models": testedModels, "lease_until": 0}).Error
+		finished := model.DB.Model(&model.SupplierChannelDraft{}).Where("channel_id = ? AND version = ? AND status = ? AND test_token = ? AND lease_until > ?", id, version, model.SupplierDraftTesting, testToken, time.Now().Unix()).Updates(map[string]any{"status": status, "error_code": status, "tested_models": testedModels, "lease_until": 0})
+		if finished.Error != nil || finished.RowsAffected != 1 || status != model.SupplierDraftReady {
+			return
+		}
+		// A draft whose supplier chose its groups goes live once its test passes.
+		published, err := model.PublishTestedSupplierChannelDraft(id, owner, version)
+		if err != nil {
+			common.SysError(common.LogText("supplier channel %d passed its test but was not published: %s", id, err.Error()))
+			return
+		}
+		if !published {
+			return
+		}
+		model.InitChannelCache()
+		closeSupplierWebSocketsForRemovedGroups(&live, strings.Split(draft.PublishGroups, ","))
+		common.SysLog(common.LogText("supplier channel %d was published to the groups its supplier chose: %s", id, draft.PublishGroups))
 	}()
 	account, err := model.GetSupplierAccount(owner)
 	if err != nil || !account.SupplyEnabled || !account.AllowsTemplate(draft.Template(), strings.Split(draft.Models, ",")) {
@@ -1594,6 +1751,10 @@ func validateSupplierChannelDraft(id int, owner string, version int64, userID in
 	channel.Type, channel.Key, channel.Keys, channel.BaseURL, channel.Models = draft.Type, secret, nil, &draft.BaseURL, draft.Models
 	draft.ApplyTemplate(&channel)
 	channel.Group = account.Group
+	// Probe in a group the channel can actually be published to.
+	if groups := account.Groups(); len(groups) > 0 {
+		channel.Group = groups[0]
+	}
 	channel.CostRatio, channel.CostVersionID = pricing.CostRatio, pricing.CostVersionID
 	channel.ChannelInfo = model.ChannelInfo{}
 	// This copy is used by the restricted probe, even while production is disabled.

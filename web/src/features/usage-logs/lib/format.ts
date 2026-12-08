@@ -521,6 +521,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'channel.update': 'Updated channel {{name}} (ID: {{id}})',
   'supplier.channel.save': 'Saved supplier channel (ID: {{id}})',
   'supplier.channel.pause': 'Changed supplier channel pause state (ID: {{id}})',
+  'supplier.channel.priority':
+    'Changed supplier channel priority (ID: {{id}}, priority: {{priority}})',
   'supplier.channel.copy':
     'Copied supplier channel (source ID: {{source_id}}, new ID: {{id}})',
   'supplier.channel.discard': 'Discarded supplier channel draft (ID: {{id}})',

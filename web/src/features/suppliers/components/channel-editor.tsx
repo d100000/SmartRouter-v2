@@ -58,12 +58,20 @@ interface Props {
   supplierId?: string
   channel?: SupplyChannel
   templates: SupplierTemplate[]
+  /** Groups the supplier may publish to. With them a passed test goes live. */
+  groups?: string[]
   onClose: () => void
 }
 export function ChannelEditor(props: Props) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const verification = useSecureVerification()
+  const allowedGroups = props.groups ?? []
+  // The choice saved with a pending version comes before the published groups.
+  const chosenGroups =
+    props.channel?.publish_groups ??
+    props.channel?.group?.split(',').filter(Boolean) ??
+    []
   const form = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -74,6 +82,10 @@ export function ChannelEditor(props: Props) {
       base_url: props.channel?.base_url ?? '',
       key: '',
       models: props.channel?.models ?? [],
+      // A channel that has no groups yet starts with every one it may use.
+      groups: chosenGroups.length
+        ? chosenGroups.filter((group) => allowedGroups.includes(group))
+        : allowedGroups,
       remark: props.channel?.remark ?? '',
     },
   })
@@ -91,6 +103,10 @@ export function ChannelEditor(props: Props) {
   const mutation = useMutation({
     mutationFn: async () => {
       const values = form.getValues()
+      if (allowedGroups.length > 0 && values.groups.length === 0) {
+        form.setError('groups', { message: t('Select at least one group') })
+        return false
+      }
       const credentialChange =
         !props.channel ||
         values.key !== '' ||
@@ -119,6 +135,7 @@ export function ChannelEditor(props: Props) {
         {
           ...values,
           key: values.key || undefined,
+          groups: allowedGroups.length > 0 ? values.groups : undefined,
           version: props.channel?.version,
         },
         proofToken,
@@ -145,7 +162,13 @@ export function ChannelEditor(props: Props) {
         open={!verification.isActive}
         onOpenChange={(open) => !open && !mutation.isPending && props.onClose()}
         title={props.channel ? t('Submit update') : t('Add Channel')}
-        description={t('Test the draft before an administrator publishes it.')}
+        description={
+          allowedGroups.length > 0
+            ? t(
+                'Saving starts a test. Models that pass go live in the selected groups.'
+              )
+            : t('Test the draft before an administrator publishes it.')
+        }
       >
         <Form {...form}>
           <form
@@ -279,6 +302,30 @@ export function ChannelEditor(props: Props) {
                 </FormItem>
               )}
             />
+            {allowedGroups.length > 0 && (
+              <FormField
+                control={form.control}
+                name='groups'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Groups')}</FormLabel>
+                    <FormControl>
+                      <MultiSelect
+                        aria-label={t('Groups')}
+                        options={allowedGroups.map((group) => ({
+                          value: group,
+                          label: group,
+                        }))}
+                        selected={field.value}
+                        onChange={field.onChange}
+                        disabled={mutation.isPending}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            )}
             <FormField
               control={form.control}
               name='remark'

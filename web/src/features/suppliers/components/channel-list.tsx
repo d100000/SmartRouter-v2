@@ -31,15 +31,23 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { getSupplyChannels, testSupplyChannel, supplyQueryKey } from '../api'
+import {
+  getSupplyChannels,
+  setSupplyChannelPaused,
+  supplyQueryKey,
+  testSupplyChannel,
+} from '../api'
 import type { SupplierMode, SupplierTemplate, SupplyChannel } from '../types'
 import { ChannelEditor } from './channel-editor'
 import { ChannelLimitsDialog } from './channel-limits-dialog'
+import { ChannelPriorityDialog } from './channel-priority-dialog'
 import { SupplierChannelTestStatus } from './channel-test-status'
 
 interface Props {
   mode: SupplierMode
   templates?: SupplierTemplate[]
+  /** Groups the signed-in supplier may publish its channels to. */
+  groups?: string[]
 }
 export function SupplyChannelList(props: Props) {
   const { t } = useTranslation()
@@ -51,6 +59,7 @@ export function SupplyChannelList(props: Props) {
   const [editing, setEditing] = useState<SupplyChannel | 'new' | null>(null)
   const [detailSnapshot, setDetail] = useState<SupplyChannel | null>(null)
   const [limits, setLimits] = useState<SupplyChannel | null>(null)
+  const [ranking, setRanking] = useState<SupplyChannel | null>(null)
   const query = useQuery<Awaited<ReturnType<typeof getSupplyChannels>>>({
     meta: { errorRedirect: false },
     queryKey: [
@@ -87,6 +96,14 @@ export function SupplyChannelList(props: Props) {
     mutationFn: (channel: SupplyChannel) => testSupplyChannel(channel),
     onSuccess: () => {
       toast.success(t('Channel test requested'))
+      void queryClient.invalidateQueries({ queryKey: supplyQueryKey })
+    },
+  })
+  const pauseMutation = useMutation({
+    mutationFn: (channel: SupplyChannel) =>
+      setSupplyChannelPaused(channel.id, !channel.paused),
+    onSuccess: (_, channel) => {
+      toast.success(channel.paused ? t('Channel resumed') : t('Channel paused'))
       void queryClient.invalidateQueries({ queryKey: supplyQueryKey })
     },
   })
@@ -144,7 +161,13 @@ export function SupplyChannelList(props: Props) {
           <SupplierChannelTestStatus status={row.original.validation_status} />
         ),
       },
-      { accessorKey: 'priority', header: t('Supplier internal priority') },
+      {
+        accessorKey: 'priority',
+        header:
+          props.mode === 'supplier'
+            ? t('Priority')
+            : t('Supplier internal priority'),
+      },
       {
         id: 'actions',
         header: t('Actions'),
@@ -187,11 +210,32 @@ export function SupplyChannelList(props: Props) {
                   </Button>
                 </>
               )}
+            {/* Only a published channel takes traffic to pause or rank. */}
+            {props.mode === 'supplier' &&
+              row.original.has_validated_config !== false && (
+                <>
+                  <Button
+                    size='sm'
+                    variant='ghost'
+                    disabled={pauseMutation.isPending}
+                    onClick={() => pauseMutation.mutate(row.original)}
+                  >
+                    {row.original.paused ? t('Resume') : t('Pause')}
+                  </Button>
+                  <Button
+                    size='sm'
+                    variant='ghost'
+                    onClick={() => setRanking(row.original)}
+                  >
+                    {t('Set priority')}
+                  </Button>
+                </>
+              )}
           </div>
         ),
       },
     ],
-    [props.mode, t, testMutation]
+    [props.mode, t, testMutation, pauseMutation]
   )
   const { table } = useDataTable({
     data: query.data?.items ?? [],
@@ -284,7 +328,15 @@ export function SupplyChannelList(props: Props) {
           key={editing === 'new' ? 'new' : editing.id}
           channel={editing === 'new' ? undefined : editing}
           templates={props.templates ?? []}
+          groups={props.groups}
           onClose={() => setEditing(null)}
+        />
+      )}
+      {ranking && (
+        <ChannelPriorityDialog
+          key={ranking.id}
+          channel={ranking}
+          onClose={() => setRanking(null)}
         />
       )}
       {limits && (
@@ -340,6 +392,22 @@ export function SupplyChannelList(props: Props) {
               <div>
                 <dt className='text-muted-foreground'>{t('Tested models')}</dt>
                 <dd className='break-all'>{detail.tested_models.join(', ')}</dd>
+              </div>
+            )}
+            {props.mode === 'supplier' && detail.group && (
+              <div>
+                <dt className='text-muted-foreground'>{t('Group')}</dt>
+                <dd className='break-all'>{detail.group}</dd>
+              </div>
+            )}
+            {props.mode === 'supplier' && detail.publish_groups && (
+              <div>
+                <dt className='text-muted-foreground'>
+                  {t('Groups after the test passes')}
+                </dt>
+                <dd className='break-all'>
+                  {detail.publish_groups.join(', ')}
+                </dd>
               </div>
             )}
             {props.mode === 'viewer' && (

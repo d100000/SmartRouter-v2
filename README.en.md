@@ -16,7 +16,7 @@ Self-hosted AI gateway and LLM router built on new-api · adaptive multi-channel
   <a href="./LICENSE"><img src="./assets/readme/license.svg" alt="AGPL-3.0 license"></a>
 </p>
 
-**Latest update 2026-12-07**: Zhipu GLM plans and credits on the channel page · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
+**Latest update 2026-12-07**: suppliers publish without review (with publishable groups set, saving a channel starts a test and a passed test goes live), suppliers pause, resume and rank their own channels, publishable groups for suppliers, Zhipu GLM plans and credits on the channel page · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
 
 [Features](#sr-purpose) · [Quick start](#sr-start) · [Routing](#sr-routing) · [Suppliers](#sr-suppliers) · [Channel limits](#sr-channel-limits) · [Configuration](#sr-config) · [Changelog](#sr-changelog) · [FAQ](#sr-faq) · [Development](#sr-development) · [Contributing](#sr-contributing) · [Upstream and license](#sr-upstream)
 
@@ -49,9 +49,9 @@ This project is built on [new-api](https://github.com/QuantumNous/new-api). It k
 | Unified model endpoint | Use OpenAI Chat / Responses, Anthropic Messages and Gemini, plus supported image, audio, embedding and rerank endpoints |
 | Adaptive channel routing | Distribute traffic by channel success rate, time to first output and current load; channel priority and weight still apply; new channels ramp up gradually, failing channels cool down and are probed for recovery, with controlled retries and capacity protection |
 | Session stickiness | With channel affinity enabled, a session keeps using the same channel to preserve the upstream prompt cache; it yields when the channel keeps failing and returns to a higher-priority channel after being idle |
-| Supplier workspace | Administrators create supplier accounts; suppliers maintain their own channels, models, on/off state and internal priority, and see their own supply data |
+| Supplier workspace | Administrators create supplier accounts; suppliers maintain their own channels and models, pause and resume them, set their internal priority, and see their own supply data |
 | Channel viewer | A regular user with read-only access to non-secret information of all channels, keeping their own API keys, calls and account features |
-| Channel usage limits | Set RPM, TPM and a daily purchase-cost budget per channel; administrators manage all channels, suppliers manage their own |
+| Channel usage limits | Set RPM, TPM and a daily purchase-cost budget per channel; administrators set them, and suppliers can view the limits and usage of their own channels |
 | Asynchronous and realtime calls | Supported task plugins, Midjourney/SwapFace tasks, and per-generation admission control for Responses WebSocket and Realtime |
 | Operations and cost | Channel usage, cache statistics, purchase cost, stability, task status, budget events and redacted logs, with real usage kept apart from unknown outcomes |
 | Error analysis | Summarize failed requests of a chosen period, merge them by error type, and have a model you configure write a report: severity, affected requests, channels and models involved, investigation steps |
@@ -119,7 +119,9 @@ curl --fail-with-body http://localhost:3000/v1/chat/completions \
 
 ### Enable supplier supply
 
-An administrator first configures authorization templates, available models and the purchase-cost rules that are needed under "Channel suppliers", then creates a "channel supplier" account in user management and assigns it to the supplier. A supplier must change the password at first login, then submits channel configuration and completes model verification for the protocol; asynchronous models must reach a successful final task state, acceptance alone is not enough.
+An administrator first configures authorization templates, available models, publishable groups and the purchase-cost rules that are needed under "Channel suppliers", then creates a "channel supplier" account in user management and assigns it to the supplier. A supplier must change the password at first login, then submits channel configuration and completes model verification for the protocol; asynchronous models must reach a successful final task state, acceptance alone is not enough.
+
+Once a supplier has publishable groups, it publishes inside them on its own: saving a channel starts a test, and the models that pass go live in the groups the supplier selected, without an administrator's review. For a supplier left at "Allow publishing to all groups", an administrator still reviews and publishes each tested channel.
 
 Submitting supplier credentials requires **HTTPS, a Secure session cookie and a configured encryption key ring**. The local HTTP example above is fine for trying the console, but it does not bypass the transport protection of supplier credential submission. For real suppliers, put the instance behind HTTPS and check the reverse-proxy settings.
 
@@ -165,10 +167,11 @@ To grant channel viewing: create a regular user, choose "Grant channel viewing" 
 | --- | --- | --- | --- | --- |
 | Own API keys, model calls and account | Existing rules | Keeps all regular-user features | Dedicated supply account, no consumer features | Existing rules |
 | View non-secret channel information | No access to all channels | All channels, read-only | Own channels only | By administrator permission |
-| Create, change, pause channels | No | No | Own channels and authorized settings | By administrator permission |
-| Adjust priority inside the supplier pool | No | No | Own channel pool only | Yes |
+| Create, change, pause and resume channels | No | No | Own channels and authorized settings | By administrator permission |
+| Publish a channel to groups | No | No | Only the publishable groups an administrator set, automatically after a passed test | Yes |
+| Adjust priority inside the supplier pool | No | No | Own published channels only | Yes |
 | Configure platform-wide scheduling priority | No | No | No | Yes |
-| Set channel RPM, TPM, daily budget | No | No | Own channels only | All channels |
+| Set channel RPM, TPM, daily budget | No | No | No; can view the limits of own channels | All channels |
 | View and export supply logs | No | Not granted | Own redacted records only | By administrator permission |
 | Read back protected upstream channel keys | No | No | No | No |
 
@@ -182,7 +185,7 @@ Protected credentials are submitted over HTTPS and stored encrypted; management 
 
 ## Channel RPM, TPM and daily budget
 
-The three limits are configured independently. **A limit that is unset or turned off does not apply.** Suppliers can adjust the limits of their own channels but cannot lift an administrator's supply suspension.
+The three limits are configured independently. **A limit that is unset or turned off does not apply.** Administrators set the limits; suppliers can view the limits and usage of their own channels. Suppliers can pause and resume their own channels but cannot lift an administrator's supply suspension.
 
 | Limit | What is counted | Recovery |
 | --- | --- | --- |
@@ -208,7 +211,7 @@ A daily budget needs valid purchase-cost rules. The cost the platform accounts m
 | Channel overview | Channel calls, usage, cache and cost, compared along the available dimensions |
 | Channel management | Maintain channels, models, priorities and weights; set request header overrides, which can carry the user ID, the channel ID, the model name and the request time; Details beside a channel's health shows its success rate, first-token time, RPM and latest 20 requests, with a failures-only view and a link to the usage logs |
 | Supplier management | Create supplier identities, set authorization scope, supply state and platform pool policy, see which supplier owns a channel |
-| Supplier workspace | Maintain own channels, model verification, internal order and limits; view own overview, stability and supply logs |
+| Supplier workspace | Maintain own channels and model verification, pause and resume them, set their internal priority; view own channel limits, overview, stability and supply logs |
 | Error analysis | Administrators pick a period and generate a failure report; after entering the analysis model's address and key the model list can be fetched, and common models get a matching context budget |
 | Logs and audit | Authorized call records, abnormal states and management events; in the usage logs an administrator sees the retry chain of a request and the channel affinity it followed (rule, group, affinity ID) in the channel column; suppliers only get the permitted redacted fields |
 
@@ -263,7 +266,15 @@ Newest first, limited to changes you notice when using the gateway. The full rec
 
 ### 2026-12-07
 
+- **Suppliers**: publishing without review. Once a supplier has "Publishable groups", it selects among them when it adds or changes a channel. Saving starts a test, and the models that pass go live in the selected groups without an administrator's review; a version that fails its test is not published and the published configuration keeps serving. A change to a published channel keeps the priority and weight an administrator set. A new channel goes live with priority 0 and weight 0: the supplier's channels share traffic evenly while none of them has a weight, and once an administrator has given other channels a weight, the new one only serves when the others are unavailable until it gets a weight too. Suppliers left at "Allow publishing to all groups", and channels an administrator submits for a supplier, keep the previous flow: an administrator reviews and publishes them. **Upgrade note**: suppliers that already have publishable groups publish on their own after the upgrade.
+- **Suppliers**: a supplier can pause and resume its own published channels in the workspace and set their priority. A paused channel takes no new requests and the WebSocket connections that run through it are closed. Resuming does not enable a channel that an administrator or a health check disabled, and an administrator who enables a channel also lifts the supplier's pause. A higher priority number is preferred; it only ranks the supplier's own channels against each other, and groups and weight stay unchanged. Both actions only work on channels that belong to the supplier, including those an administrator added for it, and are not offered for a channel that is not published yet. The "Priority" column of a supplier's channel list shows the real value; it always read 0 before.
+- **Suppliers**: the channel details in the supplier workspace show the channel's groups and the groups a version under test will go live in.
 - **Channels**: Zhipu GLM channels show their GLM plan and the credits left on the channel page. A Zhipu channel on the default address or `glm-coding-plan`, or a channel of any type whose address is on `open.bigmodel.cn`, counts as a Zhipu GLM channel; its query goes to Zhipu's open platform only, never to another address set on the channel. Clicking the balance in the "Used / Remaining" column ("GLM plan" before the first query) reads the GLM Coding Plan's 5-hour and weekly credits (used, limit, remaining and reset time), the plan's name, billing cycle, status, subscription period, next renewal date, renewal price, whether payment is pending and whether it renews automatically, and the pay-as-you-go balance. The list shows the fullest credit window (such as "3% used"), with a warning icon when an unpaid renewal is due within 7 days or the plan is not active. An account without a plan shows its pay-as-you-go balance in CNY, converted to the USD balance at the exchange rate. "Update all balances" refreshes these channels too, and a channel with a plan is not disabled automatically because its pay-as-you-go balance is 0. The international platform z.ai, multi-key channels and supplier channels are not supported yet. The usage windows in every channel's balance tooltip now also show what is left.
+
+### 2026-12-05
+
+- **Suppliers**: publishable groups. Turn off "Allow publishing to all groups" when adding or editing a supplier to choose the groups its channels may be published to. Publishing, routing changes, the general channel editor and tag-wide group edits all enforce the selection. Narrowing it is refused while a published channel still uses a group outside it; change that channel's routing first. Existing suppliers stay unrestricted.
+- **Suppliers**: the supplier list shows each supplier's publishable groups; the publish dialog offers only those groups, preselects the group when there is just one, and states that priority and weight rank a channel among the same supplier's channels.
 
 ### 2026-11-25
 

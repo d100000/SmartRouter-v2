@@ -174,6 +174,34 @@ export async function testSupplyChannel(
     ).data
   )
 }
+/** Stops or resumes traffic to one of the signed-in supplier's channels. */
+export async function setSupplyChannelPaused(
+  channelId: number,
+  paused: boolean
+): Promise<void> {
+  requireServerSuccess(
+    (
+      await api.post<Response<unknown>>(
+        `/api/supplier/channels/${channelId}/status`,
+        { paused }
+      )
+    ).data
+  )
+}
+/** Ranks one of the signed-in supplier's channels among its own channels. */
+export async function setSupplyChannelPriority(
+  channelId: number,
+  priority: number
+): Promise<void> {
+  requireServerSuccess(
+    (
+      await api.put<Response<unknown>>(
+        `/api/supplier/channels/${channelId}/priority`,
+        { priority }
+      )
+    ).data
+  )
+}
 export async function getChannelLimits(
   channelId: number,
   audience: SupplierMode | 'admin',
@@ -268,6 +296,8 @@ export async function saveSupplier(
     allowed_models: payload.allowed_models,
     allow_all_templates: payload.allow_all_templates,
     allow_all_models: payload.allow_all_models,
+    allow_all_groups: payload.allow_all_groups,
+    allowed_groups: payload.allowed_groups,
     max_channels: payload.max_channels,
     max_output_tokens: payload.max_output_tokens,
     max_input_tokens: payload.max_input_tokens,

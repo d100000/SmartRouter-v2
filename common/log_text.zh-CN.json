@@ -756,6 +756,8 @@
   "subscription payment completion": "订阅支付完成",
   "subscription quota reset task failed: %v": "重置订阅额度失败: %v",
   "subscription quota reset task started: tick=%s": "订阅额度重置任务已启动: tick=%s",
+  "supplier channel %d passed its test but was not published: %s": "供应商渠道 %d 测试通过，但未能上线: %s",
+  "supplier channel %d was published to the groups its supplier chose: %s": "供应商渠道 %d 已上线到供应商选择的分组: %s",
   "sweepTimedOutTasks CAS update error for task %s: %v": "sweepTimedOutTasks: 更新任务 %s 的状态出错: %v",
   "sweepTimedOutTasks: task %s already transitioned, skip": "sweepTimedOutTasks: 任务 %s 的状态已由其他进程更新，跳过",
   "sweepTimedOutTasks: timed out %d tasks": "sweepTimedOutTasks: 已把 %d 个超时任务标记为失败",

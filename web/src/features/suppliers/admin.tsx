@@ -166,6 +166,23 @@ export function SuppliersAdmin(props: {
           </Badge>
         ),
       },
+      {
+        id: 'allowed_groups',
+        header: t('Publishable groups'),
+        cell: ({ row }) => {
+          const groups = row.original.allowed_groups ?? []
+          if (groups.length === 0) return t('All Groups')
+          return (
+            <div className='flex flex-wrap gap-1'>
+              {groups.map((group) => (
+                <Badge key={group} variant='outline'>
+                  {group}
+                </Badge>
+              ))}
+            </div>
+          )
+        },
+      },
       { accessorKey: 'max_channels', header: t('Maximum channels') },
       {
         id: 'actions',

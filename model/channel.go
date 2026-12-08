@@ -1345,7 +1345,8 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if status == common.ChannelStatusEnabled && !channel.HasPublishedConfiguration() {
 			return nil
 		}
-		resumingLegacyPause := administrative && status == common.ChannelStatusEnabled && channel.SupplierPaused
+		// An administrator who enables a channel also lifts its supplier's pause.
+		resumingSupplierPause := administrative && status == common.ChannelStatusEnabled && channel.SupplierPaused
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
 			return nil
 		}
@@ -1371,7 +1372,7 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
 		overridesFunding := status == common.ChannelStatusAutoDisabled && strings.HasPrefix(fmt.Sprint(channel.GetOtherInfo()["status_reason"]), "Upstream funding restriction (event #")
-		if channel.Status == status && !resumingLegacyPause && !overridesKeyExhaustion && !overridesFunding && (!channel.ChannelInfo.IsMultiKey || usingKey == "") {
+		if channel.Status == status && !resumingSupplierPause && !overridesKeyExhaustion && !overridesFunding && (!channel.ChannelInfo.IsMultiKey || usingKey == "") {
 			return nil
 		}
 		beforeStatus := channel.Status
@@ -1395,7 +1396,7 @@ func updateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if err := channel.saveStatusState(tx); err != nil {
 			return err
 		}
-		if resumingLegacyPause {
+		if resumingSupplierPause {
 			if err := tx.Model(channel).UpdateColumn("supplier_paused", false).Error; err != nil {
 				return err
 			}
@@ -1573,6 +1574,19 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			}
 			// A supplier moved into the tag after the check must remain protected.
 			query = query.Where("owner_supplier_id IS NULL OR owner_supplier_id = ?", "")
+		}
+		if updateData.Group != "" {
+			// A tag-wide group change must respect every tagged supplier's restriction.
+			var accounts []SupplierAccount
+			owners := query.Session(&gorm.Session{}).Select("owner_supplier_id").Where("owner_supplier_id <> ?", "")
+			if err := tx.Where("supplier_id IN (?)", owners).Find(&accounts).Error; err != nil {
+				return err
+			}
+			for i := range accounts {
+				if !accounts[i].AllowsGroups(updateData.GetGroups()) {
+					return common.NewMessage("Select only groups this supplier may be published to.")
+				}
+			}
 		}
 		if err := query.Updates(updateData).Error; err != nil {
 			return err
