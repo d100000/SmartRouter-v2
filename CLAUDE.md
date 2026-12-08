@@ -16,6 +16,7 @@ Rules:
 - After reading, follow every rule in `AGENTS.md` for the rest of the work.
 - If the task touches `web/`, also Read `web/AGENTS.md` before editing frontend files.
 - If the task touches billing as defined under **Billing rules (mandatory read gate)** in `AGENTS.md`, also Read `.agents/rules/billing.md` in full before planning or editing. Tasks outside that definition may skip it.
+- The project skills that `AGENTS.md` and `web/AGENTS.md` refer to (`shadcn-ui`, `i18n-translate`, `vercel-react-best-practices`) are plain files under `.agents/skills/<name>/SKILL.md`, not registered Claude Code skills. When a rule asks for one, Read its `SKILL.md`.
 
 This file only adds commands and an architecture map; AGENTS.md is the source of truth for rules.
 
@@ -28,42 +29,78 @@ make test                                   # all three modules, GOWORK=off (wha
 go test ./service/ -run TestName -count=1   # single test in the root module
 cd relaykit && GOWORK=off go test ./...     # module-local; same for tokenkit
 go vet ./... && go build ./...              # CI runs both in each module
-go run main.go                              # API server (default SQLite one-api.db)
+go run main.go                              # API server on :3000 (default SQLite one-api.db)
 ```
 
-`main.go` embeds `web/dist` via `//go:embed`, so building/vetting the root `main` package needs the frontend built first (`make build-web`). `make test` skips the root `main` package for this reason.
+`main.go` embeds `web/dist` via `//go:embed`, so building/vetting the root `main` package needs that directory. Either build the frontend (`make build-web`) or, when only Go is being checked, create the placeholder CI uses: `mkdir -p web/dist && touch web/dist/index.html`. `make test` skips the root `main` package for this reason.
 
-Frontend (run inside `web/`, use Bun):
+Database tests run on SQLite by default. Most of them also cover MySQL and PostgreSQL when `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN` are set, and skip those dialects otherwise; a few suites read their own variables (`TEST_ANALYSIS_*_DSN`, `TEST_FUNDING_*_DSN`, `TEST_CLICKHOUSE_DSN`; grep the test file for `TEST_`). This is how the three-database rule in AGENTS.md is exercised. Use throwaway databases: the tests create and drop tables.
+
+Frontend (run inside `web/`, use Bun; CI uses Bun 1.4.4):
 
 ```bash
 bun install
 bun run dev            # or `make dev-web` from repo root (port 5173)
 bun run typecheck      # `bun check -b`, run in CI
 bun run test           # vitest, run in CI; single file: bunx vitest run path/to/file.test.ts
-bun run lint           # oxlint
+bun run lint           # oxlint; `lint:fix` applies fixes
 bun run format         # oxfmt via scripts/, preserves protected headers
+bun run build          # production build into web/dist; `build:check` typechecks first
 bun run i18n:sync
+bun run lint:plugins   # oxlint over ../plugins; `format:plugins` / `format:plugins:check` for oxfmt
 ```
 
-Docker dev stack (Postgres + API): `make dev-api`, `make dev-api-rebuild`; `make reset-setup` resets the setup wizard state.
+The dev server proxies `/api`, `/v1`, `/mj` and `/pg` to `http://localhost:3000`; set `VITE_REACT_APP_SERVER_URL` to point it elsewhere.
+
+CI (`.github/workflows/ci.yml`) runs on pull requests only: vet, build and `make test` for the backend, typecheck and tests for the frontend. Lint and format are not in CI, so run them locally.
+
+Docker dev stack (API built from local source + Postgres + Redis): `make dev-api`, `make dev-api-rebuild`; `make reset-setup` resets the setup wizard state.
+
+Scheduling end-to-end checks: `e2e/scheduling/` is a Python black-box harness (priority, weight, failover, stickiness, exact quota settlement) that needs a built binary running on a fresh SQLite database plus `mock_upstream.py`; the steps are in `e2e/scheduling/README.md`. It creates a root user and channels, so never point it at a real database. `e2e/doc_parse_test.go` is an ordinary Go test and runs with `make test`.
 
 ## Architecture
 
-Request path for relay (`/v1/...`): `router/relay-router.go` → `middleware/` (`TokenAuth`, `distributor.go` picks the channel, rate limits) → `controller/relay.go` `Relay()` (retry loop, error rendering per relay format) → `relay/*_handler.go` per API shape → `relay/channel/<provider>/` adaptor (implements `relay/channel/adapter.go`) → upstream. Billing pre-consume/settlement lives in `relay/` + `service/` (see billing gate in AGENTS.md).
+Request path for relay (`/v1/...`): `router/relay-router.go` → `middleware/` (`TokenAuth`, rate limits, `distributor.go` `Distribute()` picks the first channel) → `controller/relay.go` `Relay()` (retry loop that re-selects through `getChannel`, error rendering per relay format) → `relay/*_handler.go` per API shape → `relay/channel/<provider>/` adaptor (implements `relay/channel/adapter.go`) → upstream. Billing pre-consume/settlement lives in `relay/` + `service/` (see billing gate in AGENTS.md). Async work (video, Midjourney, task plugins) enters through `router/task-router.go` / `video-router.go` and `controller.RelayTask`, and is polled afterwards by system tasks.
 
-Layers: `router/` (route groups) → `controller/` (HTTP handlers) → `service/` (business logic) → `model/` (GORM models, cache, migrations in `model/main.go`). `setting/` holds runtime options loaded from the `options` table; `dto/` and `types/` hold shared request/error types; `constant/` holds context keys and channel types.
+Layers: `router/` (route groups) → `controller/` (HTTP handlers) → `service/` (business logic) → `model/` (GORM models, cache, migrations in `model/main.go`). `setting/` holds runtime options loaded from the `options` table; `constant/` holds context keys and channel types. Protocol DTOs and `NewAPIError` live in `relaykit/dto` and `relaykit/types`; the root `dto/` and `types/` keep host-only types (tasks, channel constraints, price data).
 
-### Local fork: scheduling center (智能路由)
+Startup and background work: `main.go` `InitResources()` opens the main database and runs migrations, loads authz policy and options, then the log database, Redis and i18n; `main()` then starts sync loops and workers. Nodes share state only through the database and Redis: channel cache, options and authz policy are re-read every `SYNC_FREQUENCY` seconds, and `NODE_TYPE=slave` skips master-only steps. Periodic and long-running jobs are system tasks: a handler implements `service.SystemTaskHandler`, registers through `service.RegisterSystemTaskHandler` (in `controller/system_task_handlers.go` or an `init()` in `service/`), and runs under a database lease (`model/system_task.go`) so that one node owns each run.
 
-This repo is new-api plus local routing and supplier extensions (see the merge commit in `git log`). Key pieces:
+Authorization: system roles are in `common/constants.go` (guest 0, user 1, supplier 2, admin 10, root 100). Admin routes add a Casbin permission on top of `AdminAuth` with `handlePermissionRoute(..., authz.ChannelRead / ChannelWrite / ChannelOperate / ChannelSensitiveWrite, ...)` (`router/channel-router.go`, `service/authz/`).
 
-- `pkg/scheduler/` — in-process engine keeping per "group × channel × model" stats (success rate, first-token latency, in-flight capacity) and computing dynamic weights. Stats are per process, not cluster-wide.
-- `service/channel_select.go` (`SelectChannelForRequest`, `CacheGetRandomSatisfiedChannel`) and `service/scheduler_routing.go` / `service/scheduling_config.go` — bridge between new-api channel candidates and the scheduler. `controller/relay.go` calls `service.ObserveSchedulingResponse` / `EndSchedulingRequest` to feed outcomes back.
+Plugins: single-file JavaScript modules in `plugins/tasks/<key>/plugin.js` are embedded by `plugins/embed.go` and registered in `jsplugin.DefaultRegistry` at init; `pkg/jsplugin/` is the runtime. The directory holds both async task plugins (video and image providers) and request plugins (`param-override`, `request-filter`, ...); provider plugins reach the relay through `relay/channel/providerplugin/`. Their Go tests are `plugins/*_test.go`.
+
+### Local fork: SmartRouter-v2 (智能路由)
+
+This repo is new-api plus local routing, supplier and operations extensions. The upstream side is the second parent of the latest `Merge new-api ...` commit in `git log`, so `git diff --stat <merge>^2 HEAD` lists what the fork changes. Product plans are in `design-plans/`.
+
+**Scheduling center**
+
+- `pkg/scheduler/` — in-process engine (`scheduler.Default`) keeping per "group × channel × model" stats (success rate, first-token latency, in-flight capacity) and computing dynamic weights. Stats are per process, not cluster-wide.
+- `service/channel_select.go` (`SelectChannelForRequest`, `CacheGetRandomSatisfiedChannel`) and `service/scheduler_routing.go` / `service/scheduling_config.go` — bridge between new-api channel candidates and the scheduler. `Distribute()`, `Relay()`, `RelayMidjourney()` and task submission all install `service.ObserveSchedulingResponse` (wraps the response writer to time the first output) and defer `EndSchedulingRequest` (releases reservations); each attempt is reported with `StartSchedulingAttempt` / `FinishSchedulingAttempt`. Per "group × model" settings are stored as JSON in the `options` row `SchedulingConfig`.
+- Supplier channels are routed in two levels: the platform engine sees one candidate per supplier, and a second engine picks the channel inside that supplier's pool (`service/supplier_routing.go`).
 - Admin UI/API: `controller/scheduling.go`, `router/scheduling-router.go`, frontend route `/scheduling`.
-- `SCHEDULING.md` documents the metrics, weight formula and operator workflow in detail (Chinese) — read it before changing scheduling behavior.
-- Supplier features: `controller/supplier*.go`, `router/supplier-router.go`, `middleware/supplier_auth.go`; product plans in `design-plans/`.
+- `SCHEDULING.md` documents the metrics, weight formula and operator workflow in detail (Chinese) — read it before changing scheduling behavior, and update it in the same change.
 
-`.local-tests/` holds ad-hoc local verification artifacts and logs, not part of the test suite.
+**Suppliers (渠道供应商)**
+
+- Supplier accounts (`RoleSupplierUser`) are management-only identities. `middleware/auth.go` rejects them on every route that is not in the allowlist `supplierDashboardRouteAllowed` (`middleware/supplier_auth.go`), and on access tokens. A new route a supplier must reach has to be added to that allowlist.
+- `model/supplier.go`: `SupplierAccount` is what an admin grants a supplier (allowed templates, channel types and models, one `Group`, `MaxChannels`, token caps, pool priority/weight/capacity). `SupplierChannelDraft` is the configuration a supplier submits. Flow: the supplier saves a draft → the validation worker (`controller.StartSupplierValidationWorker`, probes in `controller/supplier_probe.go` and `supplier_realtime_probe.go`) tests it → an admin publishes it with groups, priority and weight (`PublishSupplierChannelDraft`, `SupplierChannelRouting`). When the account names its publishable groups (`AllowedGroups`), a draft saved by the supplier itself carries the groups it chose (`PublishGroups`): the save queues the test and the worker publishes a passed draft without an admin (`PublishTestedSupplierChannelDraft`), keeping the channel's priority and weight. Published channels carry `OwnerSupplierID` and `SupplierPriority`. A supplier can pause or resume its own published channel (`SetSupplierChannelPaused` sets `Channel.SupplierPaused`, which `model.SupplierChannelAvailable` checks at request time; an admin enabling the channel clears it) and set its priority (`SetSupplierChannelPriority`, through `UpdateSupplierChannelRouting` with the published groups and weight). Limits stay admin-only; suppliers read them.
+- Supplier keys are encrypted at rest through GORM hooks on `Channel` (`model/supplier_credentials.go`) and are never returned by a management API. Supplier endpoints are treated as untrusted (`service/supplier_transport.go`); connection templates are in `service/supplier_templates.go`.
+- Routes (`router/supplier-router.go`): `/api/supplier/*` for the supplier, `/api/suppliers/*` for admins, `/api/channel/read-only/*` for channel viewers (a normal user with `channel_viewer`). Frontend: `web/src/features/suppliers`, routes `/supplier` (supplier workspace) and `/suppliers` (admin), navigation filtering in `web/src/lib/supplier-access.ts`.
+
+**Per-channel limits and accounting**
+
+- RPM / TPM / daily USD budget per channel: `model/channel_limits.go` is a ledger of attempts with leases (reserve → dispatch → sent → settle, release or unknown); `service/channel_limit_relay.go` hooks it into the relay, `service/task_channel_limits.go` and `service/realtime_limits.go` cover async tasks and realtime/WebSocket.
+- Channel overview (usage, procurement cost, stability): attempts are written as an outbox in the primary database and projected asynchronously into a daily cube (`model/channel_overview.go`, `StartOverviewProjector`).
+- Channel funding (欠费监控): `service/channel_funding.go` classifies upstream balance errors from protocol error fields only; `model/channel_funding.go` keeps incidents and recovery probes.
+- Procurement identity and credential versions: `model/upstream_credential.go`. Performance metrics: `pkg/perf_metrics/`, `model/perf_metric_*.go`.
+
+**Error analysis**
+
+- Runs as the `error_analysis` system task. Evidence is captured at relay time (`service/error_analysis_evidence.go`), collected and aggregated per day segment so that later reports reuse finished days (`model/error_analysis_*.go`), then summarized by the analysis model the operator configured (`service/error_analysis*.go`). API `/api/error-analysis` (`controller/error_analysis.go`), UI `web/src/features/error-analysis`.
+
+`.local-tests/` (gitignored) holds ad-hoc local verification artifacts and logs, not part of the test suite.
 
 ## README changelog
 
