@@ -10,11 +10,38 @@ const channelBalanceDetailKey = "balance_detail"
 
 // ChannelBalanceDetail is the last balance query of a channel, kept in
 // other_info: the result in its own currency, the last failure, and for a
-// multi-key plugin channel the result of each key by its 0-based index.
+// multi-key plugin channel the result of each key by its 0-based index. An
+// upstream that reports its plans has them in Subscriptions, and its
+// pay-as-you-go balance in AccountBalance when the plan's quota windows are
+// the balance.
 type ChannelBalanceDetail struct {
 	jsplugin.BalanceResult
-	Error string                          `json:"error,omitempty"`
-	Keys  map[string]ChannelBalanceDetail `json:"keys,omitempty"`
+	Error          string                          `json:"error,omitempty"`
+	Keys           map[string]ChannelBalanceDetail `json:"keys,omitempty"`
+	Subscriptions  []ChannelSubscription           `json:"subscriptions,omitempty"`
+	AccountBalance *ChannelAccountBalance          `json:"account_balance,omitempty"`
+}
+
+// ChannelSubscription is a plan of the upstream account. Times are unix
+// seconds, 0 when the upstream does not report them; NextRenewDate is the
+// upstream's own calendar date, YYYY-MM-DD.
+type ChannelSubscription struct {
+	Name           string   `json:"name"`
+	Status         string   `json:"status"`
+	BillingCycle   string   `json:"billing_cycle,omitempty"`
+	ValidFrom      int64    `json:"valid_from,omitempty"`
+	ValidUntil     int64    `json:"valid_until,omitempty"`
+	NextRenewDate  string   `json:"next_renew_date,omitempty"`
+	AutoRenew      bool     `json:"auto_renew"`
+	PaymentPending bool     `json:"payment_pending"`
+	RenewPrice     *float64 `json:"renew_price,omitempty"`
+	Currency       string   `json:"currency,omitempty"`
+}
+
+// ChannelAccountBalance is an amount in its currency.
+type ChannelAccountBalance struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
 }
 
 // GetBalanceDetail returns the channel's last balance query, nil before the

@@ -19,8 +19,9 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
 import { toast } from 'sonner'
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
@@ -58,6 +59,59 @@ function pluginChannel(
   })
 }
 
+/** A channel of the given type and base URL that is no task plugin. */
+function providerChannel(
+  type: number,
+  baseURL: string,
+  balanceDetail?: ChannelBalanceDetail | null
+) {
+  return channelSchema.parse({
+    id: 5,
+    name: 'Provider channel',
+    type,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance: 3,
+    balance_updated_time: 1_762_000_000,
+    base_url: baseURL,
+    balance_detail: balanceDetail,
+  })
+}
+
+/** What a Zhipu GLM query reads for an account on GLM Coding Lite. */
+const glmPlanDetail: ChannelBalanceDetail = {
+  amount: null,
+  currency: '',
+  unlimited: false,
+  windows: [
+    { name: { en: '5-hour credits', zh: '5 小时积分' }, used: 0, limit: 2000 },
+    {
+      name: { en: 'Weekly credits', zh: '每周积分' },
+      used: 284,
+      limit: 10000,
+      resetAt: 1_797_214_378,
+    },
+  ],
+  subscriptions: [
+    {
+      name: 'GLM Coding Lite',
+      status: 'VALID',
+      billing_cycle: 'quarterly',
+      valid_from: 1_797_213_600,
+      valid_until: 1_804_989_600,
+      next_renew_date: '2026-12-14',
+      auto_renew: false,
+      payment_pending: true,
+      renew_price: 283.2,
+      currency: 'CNY',
+    },
+  ],
+  account_balance: { amount: 0, currency: 'CNY' },
+}
+
 function renderCell(channel: ReturnType<typeof pluginChannel>) {
   return render(
     <QueryClientProvider client={client}>
@@ -67,6 +121,17 @@ function renderCell(channel: ReturnType<typeof pluginChannel>) {
     </QueryClientProvider>
   )
 }
+
+beforeAll(async () => {
+  // As src/i18n/config.ts does, so that labels such as 'Remaining:' are keys
+  // rather than a namespace and an empty key.
+  await i18next.init({
+    lng: 'en',
+    fallbackLng: 'en',
+    nsSeparator: false,
+    resources: { en: { translation: {} } },
+  })
+})
 
 beforeEach(() => {
   client = new QueryClient({
@@ -102,6 +167,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   cleanup()
   client.clear()
   useAuthStore.setState({ auth: originalAuth })
@@ -160,8 +226,10 @@ test('a balance of limits only shows its fullest limit, and the hover lists ever
   expect(badge?.querySelector('svg')).not.toBeNull()
 
   await user.hover(screen.getByText('90% used'))
-  expect(await screen.findByText(/^5-hour: 45 \/ 50 requests$/)).toBeVisible()
-  expect(screen.getByText(/^Weekly: 10 \/ 100$/)).toBeVisible()
+  expect(
+    await screen.findByText(/^5-hour: 45 \/ 50 requests · Remaining: 5$/)
+  ).toBeVisible()
+  expect(screen.getByText(/^Weekly: 10 \/ 100 · Remaining: 90$/)).toBeVisible()
   expect(screen.getByText(/^Last updated:/)).toBeVisible()
   expect(screen.getByText('Last error: Upstream answered 429')).toBeVisible()
   expect(screen.getByText('Click to update balance')).toBeVisible()
@@ -185,4 +253,79 @@ test('a plugin channel whose plugin cannot query a balance shows none and offers
   expect(tooltip).not.toHaveTextContent('Click to update balance')
   await user.click(badge)
   expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
+})
+
+test('a Zhipu GLM channel that was never queried offers to query its plan, and the query reports its fullest credit window', async () => {
+  const success = vi.spyOn(toast, 'success')
+  vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url === '/api/channel/update_balance/5') {
+      return {
+        data: {
+          success: true,
+          message: '',
+          balance: 3,
+          balance_detail: glmPlanDetail,
+        },
+      }
+    }
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const user = userEvent.setup()
+  renderCell(providerChannel(26, 'glm-coding-plan'))
+
+  await user.click(await screen.findByText('GLM plan'))
+
+  expect(api.get).toHaveBeenCalledWith(
+    '/api/channel/update_balance/5',
+    expect.anything()
+  )
+  await waitFor(() =>
+    expect(success).toHaveBeenCalledWith('Balance updated: 3% used')
+  )
+})
+
+test('a GLM plan shows its fullest credit window, and the hover lists the credits left, the plan, its renewal and the pay-as-you-go balance', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 11, 7, 23, 0))
+  const user = userEvent.setup()
+  renderCell(providerChannel(26, 'glm-coding-plan', glmPlanDetail))
+
+  await user.hover(await screen.findByText('3% used'))
+
+  expect(
+    await screen.findByText(
+      /^Weekly credits: 284 \/ 10,000 · Remaining: 9,716 · Reset at:/
+    )
+  ).toBeVisible()
+  expect(
+    screen.getByText('Plan: GLM Coding Lite · Quarterly · Active')
+  ).toBeVisible()
+  expect(screen.getByText(/^Subscription period:/)).toBeVisible()
+  expect(
+    screen.getByText(
+      'Next renewal: 2026-12-14 · CN¥283.2 · Payment pending · Auto-renew off'
+    )
+  ).toBeVisible()
+  expect(screen.getByText('Pay-as-you-go balance: CN¥0')).toBeVisible()
+})
+
+test('an unpaid GLM renewal due within 7 days is flagged on the badge and in the hover', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 11, 7, 23, 0))
+  const user = userEvent.setup()
+  renderCell(providerChannel(26, 'glm-coding-plan', glmPlanDetail))
+
+  const badge = (await screen.findByText('3% used')).parentElement
+  expect(badge?.querySelector('svg')).not.toBeNull()
+  await user.hover(screen.getByText('3% used'))
+  expect(
+    await screen.findByText('The renewal is due within 7 days and not paid')
+  ).toBeVisible()
+})
+
+test('a channel of another provider does not offer a GLM plan before its first query', async () => {
+  renderCell(providerChannel(1, 'https://api.openai.com'))
+
+  expect(await screen.findByText('$3')).toBeInTheDocument()
+  expect(screen.queryByText('GLM plan')).not.toBeInTheDocument()
 })

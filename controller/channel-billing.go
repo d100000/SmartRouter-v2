@@ -633,6 +633,9 @@ func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) 
 	if channel.OwnerSupplierID != "" || channel.SecretsWriteOnly {
 		return channelBalanceResult{}, model.ErrSupplierChannelOperation
 	}
+	if isZhipuGLMChannel(channel) {
+		return updateZhipuGLMBalance(channel)
+	}
 	var result channelBalanceResult
 	var err error
 	if channel.Type == constant.ChannelTypeAdvancedCustom {

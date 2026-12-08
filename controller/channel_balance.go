@@ -219,7 +219,16 @@ func updateBalanceInRun(channel *model.Channel) {
 	result, err := withBalanceTimeout(func() (channelBalanceResult, error) {
 		return updateChannelBalance(channel)
 	})
-	if err == nil && result.RawResponse == "" && emptyBalance(jsplugin.BalanceResult{Amount: &result.Balance}) {
+	if err != nil || result.RawResponse != "" {
+		return
+	}
+	// The stored detail says whether the balance is an amount at all: quota
+	// windows, such as a GLM Coding Plan's, are not used up by a zero amount.
+	balance := jsplugin.BalanceResult{Amount: &result.Balance}
+	if result.Detail != nil {
+		balance = result.Detail.BalanceResult
+	}
+	if emptyBalance(balance) {
 		service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, "", channel.GetAutoBan()), "Insufficient balance")
 	}
 }

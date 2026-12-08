@@ -21,7 +21,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import { useEffect, useState } from 'react'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeAll, expect, test, vi } from 'vitest'
 
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
@@ -33,6 +33,17 @@ import { channelsQueryKeys } from '../../lib'
 import { channelSchema, type Channel, type KeyStatus } from '../../types'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { MultiKeyManageDialog } from '../dialogs/multi-key-manage-dialog'
+
+beforeAll(async () => {
+  // As src/i18n/config.ts does, so that labels such as 'Remaining:' are keys
+  // rather than a namespace and an empty key.
+  await i18next.init({
+    lng: 'en',
+    fallbackLng: 'en',
+    nsSeparator: false,
+    resources: { en: { translation: {} } },
+  })
+})
 
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -248,7 +259,9 @@ test('a plugin channel shows each key its own balance', async () => {
   expect(within(first).getByText('CN¥42')).toBeInTheDocument()
   const second = screen.getByRole('row', { name: /^#2\s/ })
   expect(within(second).getByText('75% used')).toBeInTheDocument()
-  expect(within(second).getByText('Daily: 30 / 40')).toBeInTheDocument()
+  expect(
+    within(second).getByText('Daily: 30 / 40 · Remaining: 10')
+  ).toBeInTheDocument()
   expect(
     within(second).getByText('Last error: Key rejected by upstream')
   ).toBeInTheDocument()

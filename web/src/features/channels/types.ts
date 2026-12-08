@@ -44,6 +44,24 @@ const channelBalanceWindowSchema = z.object({
   resetAt: z.number().nullish(),
 })
 
+/** A plan of the upstream account, for an upstream that reports its plans. */
+const channelSubscriptionSchema = z.object({
+  name: z.string(),
+  /** The upstream's status; `VALID` is an active plan. */
+  status: z.string(),
+  billing_cycle: z.string().nullish(),
+  /** Unix seconds. */
+  valid_from: z.number().nullish(),
+  /** Unix seconds. */
+  valid_until: z.number().nullish(),
+  /** The upstream's calendar date, YYYY-MM-DD. */
+  next_renew_date: z.string().nullish(),
+  auto_renew: z.boolean(),
+  payment_pending: z.boolean(),
+  renew_price: z.number().nullish(),
+  currency: z.string().nullish(),
+})
+
 const channelBalanceResultSchema = z.object({
   /** In `currency`; null when the upstream reports only windows. */
   amount: z.number().nullish(),
@@ -52,6 +70,11 @@ const channelBalanceResultSchema = z.object({
   windows: z.array(channelBalanceWindowSchema).nullish(),
   /** The last failed query, kept beside the last good result. */
   error: z.string().nullish(),
+  subscriptions: z.array(channelSubscriptionSchema).nullish(),
+  /** The pay-as-you-go balance beside a plan whose windows are the balance. */
+  account_balance: z
+    .object({ amount: z.number(), currency: z.string() })
+    .nullish(),
 })
 
 export const channelBalanceDetailSchema = channelBalanceResultSchema.extend({
@@ -60,6 +83,7 @@ export const channelBalanceDetailSchema = channelBalanceResultSchema.extend({
 })
 
 export type ChannelBalanceWindow = z.infer<typeof channelBalanceWindowSchema>
+export type ChannelSubscription = z.infer<typeof channelSubscriptionSchema>
 export type ChannelBalanceResult = z.infer<typeof channelBalanceResultSchema>
 export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
 

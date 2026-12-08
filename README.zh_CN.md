@@ -17,7 +17,7 @@
   <a href="./LICENSE"><img src="./assets/readme/license.svg" alt="AGPL-3.0 license"></a>
 </p>
 
-**最近更新 2026-11-25**：渠道详情与最近请求、请求头覆盖变量、日志显示亲和性 ID、同优先级重试、错误分析按天汇总与 JSON 输出 · [更新日志](#sr-changelog) · [全部提交](https://github.com/d100000/SmartRouter-v2/commits/main/)
+**最近更新 2026-12-07**：渠道管理页查看智谱 GLM 套餐和剩余积分 · [更新日志](#sr-changelog) · [全部提交](https://github.com/d100000/SmartRouter-v2/commits/main/)
 
 <p>
   <a href="#sr-start"><img src="./assets/readme/quick-start.svg" alt="快速开始"></a>
@@ -267,6 +267,10 @@ SUPPLIER_CREDENTIAL_ACTIVE_KEY=v1
 ## 更新日志
 
 按日期倒序，只列出使用时能感受到的变化；完整记录见[提交历史](https://github.com/d100000/SmartRouter-v2/commits/main/)。
+
+### 2026-12-07
+
+- **渠道**：智谱 GLM 渠道可以在渠道管理页查看 GLM 套餐和剩余积分。渠道类型为智谱、地址为默认或 `glm-coding-plan`，或者任何类型的渠道地址在 `open.bigmodel.cn` 上，都按智谱 GLM 渠道处理；查询只发往智谱开放平台，不经渠道里填写的其他地址。点击“已使用 / 剩余”列的余额（未查询过的显示“GLM 套餐”）会读取：GLM Coding Plan 的 5 小时和每周积分（已用、总额、剩余和重置时间），套餐名称、计费周期、状态、订阅周期、下次续费日、续费价、是否待付款和是否自动续费，以及按量付费余额。列表中显示用量最高的积分窗口（如“已用 3%”），续费在 7 天内到期且尚未付款或套餐未生效时显示警告图标。没有套餐的账号显示按量付费余额（人民币，并按汇率换算为美元余额）。“更新全部余额”也会刷新这些渠道，有套餐的渠道不会因为按量付费余额为 0 被自动禁用。国际站 z.ai、多 Key 渠道和供应商渠道暂不支持。各渠道余额提示中的额度窗口现在也显示剩余量。
 
 ### 2026-11-25
 

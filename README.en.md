@@ -16,7 +16,7 @@ Self-hosted AI gateway and LLM router built on new-api · adaptive multi-channel
   <a href="./LICENSE"><img src="./assets/readme/license.svg" alt="AGPL-3.0 license"></a>
 </p>
 
-**Latest update 2026-11-25**: channel details with recent requests, request header variables, affinity ID in usage logs, same-tier retries, per-day reuse and JSON output in error analysis · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
+**Latest update 2026-12-07**: Zhipu GLM plans and credits on the channel page · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
 
 [Features](#sr-purpose) · [Quick start](#sr-start) · [Routing](#sr-routing) · [Suppliers](#sr-suppliers) · [Channel limits](#sr-channel-limits) · [Configuration](#sr-config) · [Changelog](#sr-changelog) · [FAQ](#sr-faq) · [Development](#sr-development) · [Contributing](#sr-contributing) · [Upstream and license](#sr-upstream)
 
@@ -260,6 +260,10 @@ Supplier permissions, limits and recovery rules are defined in the [channel supp
 ## Changelog
 
 Newest first, limited to changes you notice when using the gateway. The full record is the [commit history](https://github.com/d100000/SmartRouter-v2/commits/main/).
+
+### 2026-12-07
+
+- **Channels**: Zhipu GLM channels show their GLM plan and the credits left on the channel page. A Zhipu channel on the default address or `glm-coding-plan`, or a channel of any type whose address is on `open.bigmodel.cn`, counts as a Zhipu GLM channel; its query goes to Zhipu's open platform only, never to another address set on the channel. Clicking the balance in the "Used / Remaining" column ("GLM plan" before the first query) reads the GLM Coding Plan's 5-hour and weekly credits (used, limit, remaining and reset time), the plan's name, billing cycle, status, subscription period, next renewal date, renewal price, whether payment is pending and whether it renews automatically, and the pay-as-you-go balance. The list shows the fullest credit window (such as "3% used"), with a warning icon when an unpaid renewal is due within 7 days or the plan is not active. An account without a plan shows its pay-as-you-go balance in CNY, converted to the USD balance at the exchange rate. "Update all balances" refreshes these channels too, and a channel with a plan is not disabled automatically because its pay-as-you-go balance is 0. The international platform z.ai, multi-key channels and supplier channels are not supported yet. The usage windows in every channel's balance tooltip now also show what is left.
 
 ### 2026-11-25
 

@@ -23,6 +23,8 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { resolveLocalizedText } from '@/lib/localized-text'
 import { cn } from '@/lib/utils'
 
+import { formatChannelBalanceAmount } from '../lib/channel-balance'
+import { subscriptionNeedsAttention } from '../lib/zhipu-glm'
 import type { ChannelBalanceResult } from '../types'
 
 type ChannelBalanceDetailsProps = {
@@ -33,15 +35,31 @@ type ChannelBalanceDetailsProps = {
 }
 
 /**
- * The limits of a balance with their reset times, when it was last queried
- * and the last query error, one line each.
+ * The limits of a balance with what is left of them and their reset times,
+ * the upstream's plans and pay-as-you-go balance when it reports them, when
+ * it was last queried and the last query error, one line each.
  */
 export function ChannelBalanceDetails(props: ChannelBalanceDetailsProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const windows = props.result?.windows ?? []
+  const subscriptions = props.result?.subscriptions ?? []
+  const accountBalance = props.result?.account_balance
   const error = props.result?.error?.trim()
-  if (windows.length === 0 && !props.updatedTime && !error) return null
+  if (
+    windows.length === 0 &&
+    subscriptions.length === 0 &&
+    !accountBalance &&
+    !props.updatedTime &&
+    !error
+  ) {
+    return null
+  }
+  const billingCycles: Record<string, string> = {
+    monthly: t('Monthly'),
+    quarterly: t('Quarterly'),
+    yearly: t('Yearly'),
+  }
 
   return (
     <ul className={cn('space-y-0.5 text-xs', props.className)}>
@@ -51,6 +69,9 @@ export function ChannelBalanceDetails(props: ChannelBalanceDetailsProps) {
           {formatNumber(window.used, locale)} /{' '}
           {formatNumber(window.limit, locale)}
           {window.unit ? ` ${window.unit}` : ''}
+          {' · '}
+          {t('Remaining:')}{' '}
+          {formatNumber(Math.max(window.limit - window.used, 0), locale)}
           {window.resetAt ? (
             <>
               {' · '}
@@ -59,6 +80,66 @@ export function ChannelBalanceDetails(props: ChannelBalanceDetailsProps) {
           ) : null}
         </li>
       ))}
+      {subscriptions.map((subscription) => {
+        const details = [subscription.name]
+        if (subscription.billing_cycle) {
+          details.push(
+            billingCycles[subscription.billing_cycle] ??
+              subscription.billing_cycle
+          )
+        }
+        details.push(
+          subscription.status === 'VALID' ? t('Active') : subscription.status
+        )
+        const renewal = [subscription.next_renew_date || '-']
+        if (subscription.renew_price != null) {
+          renewal.push(
+            formatChannelBalanceAmount(
+              subscription.renew_price,
+              subscription.currency,
+              { locale }
+            )
+          )
+        }
+        if (subscription.payment_pending) renewal.push(t('Payment pending'))
+        renewal.push(
+          subscription.auto_renew ? t('Auto-renew on') : t('Auto-renew off')
+        )
+        return (
+          <li key={JSON.stringify(subscription)} className='space-y-0.5'>
+            <p>
+              {t('Plan:')} {details.join(' · ')}
+            </p>
+            {subscription.valid_from && subscription.valid_until ? (
+              <p>
+                {t('Subscription period:')}{' '}
+                {formatTimestampToDate(subscription.valid_from)} –{' '}
+                {formatTimestampToDate(subscription.valid_until)}
+              </p>
+            ) : null}
+            <p>
+              {t('Next renewal:')} {renewal.join(' · ')}
+            </p>
+            {subscriptionNeedsAttention(subscription) && (
+              <p className='text-destructive'>
+                {subscription.status === 'VALID'
+                  ? t('The renewal is due within 7 days and not paid')
+                  : t('The plan is not active')}
+              </p>
+            )}
+          </li>
+        )
+      })}
+      {accountBalance && (
+        <li>
+          {t('Pay-as-you-go balance:')}{' '}
+          {formatChannelBalanceAmount(
+            accountBalance.amount,
+            accountBalance.currency,
+            { locale }
+          )}
+        </li>
+      )}
       {props.updatedTime ? (
         <li>
           {t('Last updated:')} {formatTimestampToDate(props.updatedTime)}

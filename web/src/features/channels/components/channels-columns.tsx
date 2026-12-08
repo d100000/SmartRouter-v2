@@ -99,6 +99,7 @@ import {
   getChannelBalanceUsedPercent,
 } from '../lib/channel-balance'
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
+import { isZhipuGlmChannel, subscriptionNeedsAttention } from '../lib/zhipu-glm'
 import type { Channel } from '../types'
 import { ChannelBalanceDetails } from './channel-balance-details'
 import { ChannelCostCell } from './channel-cost-cell'
@@ -410,6 +411,13 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const balanceQueryable = useChannelBalanceQueryable(channel)
   const detail = channel.balance_detail
   const usedPercent = getChannelBalanceUsedPercent(detail?.windows)
+  // A Zhipu GLM channel's query reads its plan and credits; before the first
+  // one, the badge says so instead of a USD balance it does not have.
+  const glmPlanUnread = isZhipuGlmChannel(channel) && !detail
+  const planNeedsAttention =
+    detail?.subscriptions?.some((subscription) =>
+      subscriptionNeedsAttention(subscription)
+    ) ?? false
   const ownCurrency =
     detail?.amount != null &&
     Boolean(detail.currency?.trim()) &&
@@ -587,6 +595,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     remainingBadgeLabel = t('Updating...')
   } else if (sensitiveVisible && channel.type === 57) {
     remainingBadgeLabel = t('Account Info')
+  } else if (sensitiveVisible && glmPlanUnread) {
+    remainingBadgeLabel = t('GLM plan')
   } else if (sensitiveVisible && isInferenceChannel) {
     remainingBadgeLabel = inferenceStatusLabel
   }
@@ -595,6 +605,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     remainingTooltipLabel = maskedRemainingLabel
   } else if (channel.type === 57) {
     remainingTooltipLabel = t('Click to view Codex usage')
+  } else if (glmPlanUnread) {
+    remainingTooltipLabel = t('Query the GLM plan and the credits left')
   } else if (isInferenceChannel) {
     remainingTooltipLabel = inferenceStatusLabel
   }
@@ -603,6 +615,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     remainingBadgeVariant = 'info'
   } else if (isUpdating || !balanceQueryable) {
     remainingBadgeVariant = 'neutral'
+  } else if (glmPlanUnread) {
+    remainingBadgeVariant = 'info'
   } else if (detail?.unlimited) {
     remainingBadgeVariant = 'success'
   } else if (detail?.amount == null && usedPercent !== null) {
@@ -615,7 +629,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     <StatusBadge
       label={remainingBadgeLabel}
       variant={remainingBadgeVariant}
-      icon={sensitiveVisible && detail?.error ? AlertTriangle : undefined}
+      icon={
+        sensitiveVisible && (detail?.error || planNeedsAttention)
+          ? AlertTriangle
+          : undefined
+      }
       size='sm'
       copyable={false}
       showDot={false}

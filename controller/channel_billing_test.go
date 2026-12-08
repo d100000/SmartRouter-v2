@@ -1,9 +1,14 @@
 package controller
 
 import (
+	"encoding/json"
+	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -180,4 +185,197 @@ func TestUpdateChannelNewAPIBalanceUsesTheSmallerRemainingQuota(t *testing.T) {
 			assert.InDelta(t, tc.want, channel.Balance, 1e-9)
 		})
 	}
+}
+
+func TestIsZhipuGLMChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		channelType int
+		baseURL     *string
+		want        bool
+	}{
+		{"Zhipu V4 on the default address", constant.ChannelTypeZhipu_v4, nil, true},
+		{"Zhipu V4 with an empty base URL", constant.ChannelTypeZhipu_v4, common.GetPointer(""), true},
+		{"Zhipu V4 on the GLM Coding Plan", constant.ChannelTypeZhipu_v4, common.GetPointer("glm-coding-plan"), true},
+		{"legacy Zhipu on open.bigmodel.cn", constant.ChannelTypeZhipu, common.GetPointer("https://open.bigmodel.cn"), true},
+		{"OpenAI channel on the coding endpoint", constant.ChannelTypeOpenAI, common.GetPointer("https://open.bigmodel.cn/api/coding/paas/v4"), true},
+		{"Anthropic channel on the Anthropic endpoint", constant.ChannelTypeAnthropic, common.GetPointer("https://Open.BigModel.cn/api/anthropic"), true},
+		{"Zhipu V4 on the international plan", constant.ChannelTypeZhipu_v4, common.GetPointer("glm-coding-plan-international"), false},
+		{"OpenAI channel on z.ai", constant.ChannelTypeOpenAI, common.GetPointer("https://api.z.ai/api/coding/paas/v4"), false},
+		{"Zhipu V4 behind a relay", constant.ChannelTypeZhipu_v4, common.GetPointer("https://relay.example.com"), false},
+		{"a look-alike host", constant.ChannelTypeOpenAI, common.GetPointer("https://open.bigmodel.cn.example.com/v1"), false},
+		{"OpenAI channel on the default address", constant.ChannelTypeOpenAI, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := &model.Channel{Type: tc.channelType, BaseURL: tc.baseURL}
+			assert.Equal(t, tc.want, isZhipuGLMChannel(channel))
+		})
+	}
+}
+
+const (
+	zhipuQuotaPath        = "/api/monitor/usage/quota/limit"
+	zhipuSubscriptionPath = "/api/biz/subscription/list"
+	zhipuAccountPath      = "/api/biz/account/query-customer-account-report"
+	zhipuRejectedReply    = `{"code":1000,"msg":"身份验证失败。","success":false}`
+	// zhipuPlanDetail is the balance detail of zhipuPlanReplies.
+	zhipuPlanDetail = `{"amount":null,"currency":"","unlimited":false,
+		"windows":[
+			{"name":{"en":"5-hour credits","zh":"5 小时积分","zh-TW":"5 小時積分"},"used":0,"limit":2000},
+			{"name":{"en":"Weekly credits","zh":"每周积分","zh-TW":"每週積分"},"used":284,"limit":10000,"resetAt":1797214378}],
+		"subscriptions":[{"name":"GLM Coding Lite","status":"VALID","billing_cycle":"quarterly",
+			"valid_from":1797213600,"valid_until":1804989600,"next_renew_date":"2026-12-14",
+			"auto_renew":false,"payment_pending":true,"renew_price":283.2,"currency":"CNY"}],
+		"account_balance":{"amount":0,"currency":"CNY"}}`
+)
+
+// zhipuPlanReplies are the open platform's replies, as captured, for an
+// account with a GLM Coding Lite plan and no pay-as-you-go balance.
+var zhipuPlanReplies = map[string]string{
+	zhipuQuotaPath: `{"code":200,"msg":"操作成功","data":{"limits":[` +
+		`{"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":2000,"currentValue":0,"remaining":2000,"percentage":0},` +
+		`{"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":10000,"currentValue":284,"remaining":9715,"percentage":2,"nextResetTime":1797214378963}` +
+		`],"level":"lite"},"success":true}`,
+	zhipuSubscriptionPath: `{"code":200,"msg":"操作成功","data":[{"id":"1","customerId":"customer-123","agreementNo":"agreement-456",` +
+		`"orderNo":"order-789","productId":"product-1","productName":"GLM Coding Lite","status":"VALID","purchaseTime":"2026-09-14 10:13:22",` +
+		`"valid":"2026-12-14 10:00:00-2027-03-14 10:00:00","autoRenew":0,"actualPrice":283.20,"renewPrice":283.20,"currentPeriod":2,` +
+		`"nextRenewTime":"2026-12-14","paymentType":"WAIT_PAY","billingCycle":"quarterly","paymentChannel":"ALI"}],"success":true}`,
+	zhipuAccountPath: `{"code":200,"msg":"操作成功","data":{"balance":0E-9,"rechargeAmount":10.000000,"availableBalance":0E-9,` +
+		`"frozenBalance":0E-9,"creditStatus":"NOT_OPEN"},"success":true}`,
+}
+
+func TestZhipuGLMChannelBalance(t *testing.T) {
+	setupChannelGapsTest(t)
+	var replies atomic.Pointer[map[string]string]
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer zhipu-key" {
+			_, _ = io.WriteString(w, zhipuRejectedReply)
+			return
+		}
+		reply, ok := (*replies.Load())[r.URL.Path]
+		if !ok {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(upstream.Close)
+	previousURL := zhipuOpenPlatformURL
+	zhipuOpenPlatformURL = upstream.URL
+	t.Cleanup(func() { zhipuOpenPlatformURL = previousURL })
+
+	// insert stores a GLM Coding Plan channel whose USD balance column holds 9.
+	insert := func(t *testing.T, autoBan int) *model.Channel {
+		t.Helper()
+		channel := &model.Channel{Type: constant.ChannelTypeZhipu_v4, BaseURL: common.GetPointer("glm-coding-plan"), Key: "zhipu-key",
+			Status: common.ChannelStatusEnabled, Name: "glm", Models: "glm-5.4", Group: "default", Balance: 9, AutoBan: &autoBan}
+		require.NoError(t, channel.Insert())
+		return channel
+	}
+	// query runs the balance query of the channel page.
+	query := func(t *testing.T, channel *model.Channel, with map[string]string) (bool, string, string) {
+		t.Helper()
+		replies.Store(&with)
+		_, raw := callChannelAPI(t, UpdateChannelBalance, http.MethodGet, "/api/channel/update_balance", "", idParam(channel.Id))
+		var response struct {
+			Success       bool            `json:"success"`
+			Message       string          `json:"message"`
+			Balance       float64         `json:"balance"`
+			BalanceDetail json.RawMessage `json:"balance_detail"`
+		}
+		require.NoError(t, common.Unmarshal([]byte(raw), &response))
+		if response.Success {
+			assert.InDelta(t, storedGapsChannel(t, channel.Id).Balance, response.Balance, 1e-9)
+		}
+		return response.Success, response.Message, string(response.BalanceDetail)
+	}
+	storedDetail := func(t *testing.T, id int) string {
+		t.Helper()
+		detail, err := common.Marshal(storedGapsChannel(t, id).GetBalanceDetail())
+		require.NoError(t, err)
+		return string(detail)
+	}
+	with := func(base map[string]string, changes map[string]string) map[string]string {
+		merged := maps.Clone(base)
+		for path, reply := range changes {
+			if reply == "" {
+				delete(merged, path)
+			} else {
+				merged[path] = reply
+			}
+		}
+		return merged
+	}
+
+	t.Run("a GLM Coding Plan", func(t *testing.T) {
+		channel := insert(t, 1)
+		success, message, detail := query(t, channel, zhipuPlanReplies)
+		require.True(t, success, message)
+		assert.JSONEq(t, zhipuPlanDetail, detail)
+		assert.JSONEq(t, zhipuPlanDetail, storedDetail(t, channel.Id))
+		stored := storedGapsChannel(t, channel.Id)
+		assert.InDelta(t, 9.0, stored.Balance, 1e-9, "the quota windows are the balance; the USD balance stays")
+		assert.Positive(t, stored.BalanceUpdatedTime)
+		for _, secret := range []string{"customer-123", "agreement-456", "order-789"} {
+			assert.NotContains(t, stored.OtherInfo, secret)
+		}
+	})
+
+	t.Run("a pay-as-you-go account", func(t *testing.T) {
+		channel := insert(t, 1)
+		success, message, detail := query(t, channel, map[string]string{
+			zhipuQuotaPath:        `{"code":200,"msg":"操作成功","data":{"limits":[],"level":""},"success":true}`,
+			zhipuSubscriptionPath: `{"code":200,"msg":"操作成功","data":[],"success":true}`,
+			zhipuAccountPath:      `{"code":200,"msg":"操作成功","data":{"availableBalance":73.000000000},"success":true}`,
+		})
+		require.True(t, success, message)
+		assert.JSONEq(t, `{"amount":73,"currency":"CNY","unlimited":false,"windows":[]}`, detail)
+		assert.InDelta(t, 10.0, storedGapsChannel(t, channel.Id).Balance, 1e-9, "CNY converts at the exchange rate setting")
+	})
+
+	t.Run("a rejected key keeps the last result", func(t *testing.T) {
+		channel := insert(t, 1)
+		success, message, _ := query(t, channel, zhipuPlanReplies)
+		require.True(t, success, message)
+		rejected := map[string]string{zhipuQuotaPath: zhipuRejectedReply, zhipuSubscriptionPath: zhipuRejectedReply, zhipuAccountPath: zhipuRejectedReply}
+		success, message, _ = query(t, channel, rejected)
+		assert.False(t, success)
+		assert.Contains(t, message, "code 1000")
+		var stored model.ChannelBalanceDetail
+		require.NoError(t, common.Unmarshal([]byte(storedDetail(t, channel.Id)), &stored))
+		assert.Len(t, stored.Windows, 2)
+		assert.Len(t, stored.Subscriptions, 1)
+		assert.Contains(t, stored.Error, "身份验证失败")
+	})
+
+	t.Run("a part that fails keeps its last value", func(t *testing.T) {
+		channel := insert(t, 1)
+		success, message, _ := query(t, channel, zhipuPlanReplies)
+		require.True(t, success, message)
+		success, message, detail := query(t, channel, with(zhipuPlanReplies, map[string]string{
+			zhipuQuotaPath:        strings.Replace(zhipuPlanReplies[zhipuQuotaPath], `"currentValue":284`, `"currentValue":300`, 1),
+			zhipuSubscriptionPath: "",
+			zhipuAccountPath:      zhipuRejectedReply,
+		}))
+		require.True(t, success, message)
+		assert.JSONEq(t, strings.Replace(zhipuPlanDetail, `"used":284`, `"used":300`, 1), detail)
+	})
+
+	// A plan's channel with automatic disabling on is not taken for used up by
+	// its zero pay-as-you-go balance. TestGapsBalanceRunDisablesOnlyWhatIsUsedUp
+	// covers what an update of all balances disables.
+	t.Run("an update of all balances keeps a plan", func(t *testing.T) {
+		for name, planReplies := range map[string]map[string]string{
+			"with no pay-as-you-go balance": zhipuPlanReplies,
+			"whose quota could not be read": with(zhipuPlanReplies, map[string]string{zhipuQuotaPath: ""}),
+		} {
+			t.Run(name, func(t *testing.T) {
+				channel := insert(t, 1)
+				require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("balance", 0).Error, "a new channel has no USD balance")
+				replies.Store(&planReplies)
+				updateBalanceInRun(storedGapsChannel(t, channel.Id))
+				assert.Equal(t, common.ChannelStatusEnabled, storedGapsChannel(t, channel.Id).Status)
+			})
+		}
+	})
 }
