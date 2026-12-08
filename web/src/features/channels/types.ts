@@ -39,6 +39,7 @@ const channelBalanceWindowSchema = z.object({
   name: z.union([z.string(), z.record(z.string(), z.string())]),
   used: z.number(),
   limit: z.number(),
+  remaining: z.number().nullish(),
   unit: z.string().nullish(),
   /** Unix seconds. */
   resetAt: z.number().nullish(),
@@ -70,6 +71,7 @@ const channelBalanceResultSchema = z.object({
   windows: z.array(channelBalanceWindowSchema).nullish(),
   /** The last failed query, kept beside the last good result. */
   error: z.string().nullish(),
+  balance_unknown: z.boolean().optional(),
   subscriptions: z.array(channelSubscriptionSchema).nullish(),
   /** The pay-as-you-go balance beside a plan whose windows are the balance. */
   account_balance: z

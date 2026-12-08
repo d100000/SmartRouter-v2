@@ -551,15 +551,8 @@ func SaveSupplierChannel(c *gin.Context) {
 	}
 	recordManageAudit(c, "supplier.channel.save", map[string]any{"id": channel.Id, "supplier_id": owner, "version": channel.SupplierVersion})
 	validation := draft.ValidationStatus()
-	if draft.PublishGroups != "" {
-		// Publication follows a passed test, so the test starts with the save.
-		// A draft that could not be queued stays saved for a manual test.
-		if status, err := model.QueueSupplierChannelValidation(channel.Id, owner, channel.SupplierVersion); err == nil {
-			validation = status
-			if status == "pending" {
-				go validateSupplierChannelDraft(channel.Id, owner, channel.SupplierVersion, c.GetInt("id"))
-			}
-		}
+	if draft.PublishGroups != "" && validation == "pending" {
+		go validateSupplierChannelDraft(channel.Id, owner, channel.SupplierVersion, c.GetInt("id"))
 	}
 	common.ApiSuccess(c, gin.H{"id": channel.Id, "version": channel.SupplierVersion, "validation_status": validation})
 }
@@ -614,7 +607,7 @@ func PublishSupplierChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	closeSupplierWebSocketsForRemovedGroups(channel, request.Groups)
+	closeSupplierWebSocketsForRemovedGroups(channel.Id, channel.GetGroups(), request.Groups)
 	recordManageAudit(c, "supplier.channel.publish", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "version": request.Version, "groups": request.Groups, "models": request.Models, "priority": request.Priority, "weight": request.Weight})
 	GetSupplierChannel(c)
 }
@@ -640,7 +633,7 @@ func UpdateSupplierChannelRouting(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	closeSupplierWebSocketsForRemovedGroups(channel, request.Groups)
+	closeSupplierWebSocketsForRemovedGroups(channel.Id, channel.GetGroups(), request.Groups)
 	recordManageAudit(c, "supplier.channel.routing", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "groups": request.Groups, "priority": request.Priority, "weight": request.Weight})
 	GetSupplierChannel(c)
 }
@@ -654,25 +647,26 @@ func SetSupplierChannelPaused(c *gin.Context) {
 		return
 	}
 	var request struct {
-		Paused bool `json:"paused"`
+		Paused *bool `json:"paused"`
 	}
 	if !decodeSupplierRequest(c, &request, "paused") {
 		return
 	}
-	if !channel.SupplierValidated {
+	if request.Paused == nil || !channel.SupplierValidated {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := model.DB.Model(&model.Channel{}).Where("id = ? AND owner_supplier_id = ?", channel.Id, channel.OwnerSupplierID).UpdateColumn("supplier_paused", request.Paused).Error; err != nil {
+	paused := *request.Paused
+	if err := model.DB.Model(&model.Channel{}).Where("id = ? AND owner_supplier_id = ?", channel.Id, channel.OwnerSupplierID).UpdateColumn("supplier_paused", paused).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
 	model.BumpSyncTopic(model.SyncTopicChannels)
-	if request.Paused {
+	if paused {
 		service.CloseActiveWebSocketsForChannel(channel.Id, service.ChannelDisabledCloseReason)
 	}
-	recordManageAudit(c, "supplier.channel.pause", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "paused": request.Paused})
+	recordManageAudit(c, "supplier.channel.pause", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "paused": paused})
 	GetSupplierChannel(c)
 }
 
@@ -684,13 +678,17 @@ func SetSupplierChannelPriority(c *gin.Context) {
 		return
 	}
 	var request struct {
-		Priority int64 `json:"priority"`
+		Priority *int64 `json:"priority"`
 	}
 	if !decodeSupplierRequest(c, &request, "priority") {
 		return
 	}
+	if request.Priority == nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	// An unpublished channel has no groups, so it fails this validation too.
-	routing := model.SupplierChannelRouting{Groups: channel.GetGroups(), Priority: request.Priority, Weight: uint(channel.GetWeight())}
+	routing := model.SupplierChannelRouting{Groups: channel.GetGroups(), Priority: *request.Priority, Weight: uint(channel.GetWeight())}
 	if err := routing.Validate(); err != nil {
 		common.ApiError(c, err)
 		return
@@ -705,14 +703,14 @@ func SetSupplierChannelPriority(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	recordManageAudit(c, "supplier.channel.priority", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "priority": request.Priority})
+	recordManageAudit(c, "supplier.channel.priority", map[string]any{"id": channel.Id, "supplier_id": channel.OwnerSupplierID, "priority": routing.Priority})
 	GetSupplierChannel(c)
 }
 
-func closeSupplierWebSocketsForRemovedGroups(channel *model.Channel, groups []string) {
-	for group := range strings.SplitSeq(channel.Group, ",") {
+func closeSupplierWebSocketsForRemovedGroups(channelID int, previousGroups, groups []string) {
+	for _, group := range previousGroups {
 		if group != "" && !slices.Contains(groups, group) {
-			service.CloseActiveWebSocketsForChannel(channel.Id, "upstream connection changed; reconnect required")
+			service.CloseActiveWebSocketsForChannel(channelID, "upstream connection changed; reconnect required")
 			return
 		}
 	}
@@ -1689,25 +1687,11 @@ func validateSupplierChannelDraft(id int, owner string, version int64, userID in
 			}
 		}
 	}()
-	// The probe rewrites channel; publication compares with the live groups.
-	live := channel
 	defer func() {
 		finished := model.DB.Model(&model.SupplierChannelDraft{}).Where("channel_id = ? AND version = ? AND status = ? AND test_token = ? AND lease_until > ?", id, version, model.SupplierDraftTesting, testToken, time.Now().Unix()).Updates(map[string]any{"status": status, "error_code": status, "tested_models": testedModels, "lease_until": 0})
-		if finished.Error != nil || finished.RowsAffected != 1 || status != model.SupplierDraftReady {
-			return
+		if finished.Error == nil && finished.RowsAffected == 1 && status == model.SupplierDraftReady && draft.PublishGroups != "" {
+			publishTestedSupplierDraft(id, owner, version)
 		}
-		// A draft whose supplier chose its groups goes live once its test passes.
-		published, err := model.PublishTestedSupplierChannelDraft(id, owner, version)
-		if err != nil {
-			common.SysError(common.LogText("supplier channel %d passed its test but was not published: %s", id, err.Error()))
-			return
-		}
-		if !published {
-			return
-		}
-		model.InitChannelCache()
-		closeSupplierWebSocketsForRemovedGroups(&live, strings.Split(draft.PublishGroups, ","))
-		common.SysLog(common.LogText("supplier channel %d was published to the groups its supplier chose: %s", id, draft.PublishGroups))
 	}()
 	account, err := model.GetSupplierAccount(owner)
 	if err != nil || !account.SupplyEnabled || !account.AllowsTemplate(draft.Template(), strings.Split(draft.Models, ",")) {
@@ -1842,12 +1826,47 @@ var supplierTestSlots = make(chan struct{}, 4)
 var supplierWorkerOnce sync.Once
 var errSupplierExportLimit = errors.New("supplier export limit")
 
+func publishTestedSupplierDraft(id int, owner string, version int64) {
+	publication, err := model.PublishTestedSupplierChannelDraftWithGroups(id, owner, version)
+	if err != nil {
+		common.SysError(common.LogText("supplier channel %d passed its test but was not published: %s", id, err.Error()))
+		return
+	}
+	if publication != nil {
+		model.InitChannelCache()
+		closeSupplierWebSocketsForRemovedGroups(id, publication.PreviousGroups, publication.Groups)
+		common.SysLog(common.LogText("supplier channel %d was published to the groups its supplier chose: %s", id, strings.Join(publication.Groups, ",")))
+	}
+}
+
+// A passed test already has durable results. Retry publication without running
+// the upstream probe again. Advance beyond failed rows so later drafts get a turn.
+func recoverSupplierPublications(afterID, batchSize int) int {
+	var drafts []model.SupplierChannelDraft
+	eligible := model.DB.Model(&model.SupplierAccount{}).Select("supplier_id").Where("supply_enabled = ? AND allowed_groups <> ?", true, "")
+	result := model.DB.Select("channel_id", "supplier_id", "version").
+		Where("channel_id > ? AND status = ? AND publish_groups <> ? AND supplier_id IN (?)", afterID, model.SupplierDraftReady, "", eligible).
+		Order("channel_id ASC").Limit(batchSize).Find(&drafts)
+	if result.Error != nil {
+		return afterID
+	}
+	for _, draft := range drafts {
+		publishTestedSupplierDraft(draft.ChannelID, draft.SupplierID, draft.Version)
+	}
+	if len(drafts) < batchSize {
+		return 0
+	}
+	return drafts[len(drafts)-1].ChannelID
+}
+
 func StartSupplierValidationWorker() {
 	supplierWorkerOnce.Do(func() {
 		go func() {
 			ticker := time.NewTicker(15 * time.Second)
 			defer ticker.Stop()
+			publicationCursor := 0
 			for range ticker.C {
+				publicationCursor = recoverSupplierPublications(publicationCursor, 20)
 				_ = model.DB.Model(&model.SupplierChannelDraft{}).Where("status IN ? AND lease_until <= ?", []string{model.SupplierDraftTesting, "testing"}, time.Now().Unix()).Update("status", model.SupplierDraftQueued).Error
 				var drafts []model.SupplierChannelDraft
 				if model.DB.Where("status IN ?", supplierQueuedDraftStatuses).Order("created_at ASC").Limit(20).Find(&drafts).Error != nil {

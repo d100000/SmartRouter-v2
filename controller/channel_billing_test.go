@@ -221,8 +221,8 @@ const (
 	// zhipuPlanDetail is the balance detail of zhipuPlanReplies.
 	zhipuPlanDetail = `{"amount":null,"currency":"","unlimited":false,
 		"windows":[
-			{"name":{"en":"5-hour credits","zh":"5 小时积分","zh-TW":"5 小時積分"},"used":0,"limit":2000},
-			{"name":{"en":"Weekly credits","zh":"每周积分","zh-TW":"每週積分"},"used":284,"limit":10000,"resetAt":1797214378}],
+			{"name":{"en":"5-hour credits","zh":"5 小时积分","zh-TW":"5 小時積分"},"used":0,"limit":2000,"remaining":2000},
+			{"name":{"en":"Weekly credits","zh":"每周积分","zh-TW":"每週積分"},"used":284,"limit":10000,"remaining":9715,"resetAt":1797214378}],
 		"subscriptions":[{"name":"GLM Coding Lite","status":"VALID","billing_cycle":"quarterly",
 			"valid_from":1797213600,"valid_until":1804989600,"next_renew_date":"2026-12-14",
 			"auto_renew":false,"payment_pending":true,"renew_price":283.2,"currency":"CNY"}],
@@ -248,7 +248,11 @@ func TestZhipuGLMChannelBalance(t *testing.T) {
 	setupChannelGapsTest(t)
 	var replies atomic.Pointer[map[string]string]
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer zhipu-key" {
+		wantAuthorization := "Bearer zhipu-key"
+		if r.URL.Path == zhipuQuotaPath {
+			wantAuthorization = "zhipu-key"
+		}
+		if r.Header.Get("Authorization") != wantAuthorization {
 			_, _ = io.WriteString(w, zhipuRejectedReply)
 			return
 		}
@@ -323,14 +327,24 @@ func TestZhipuGLMChannelBalance(t *testing.T) {
 
 	t.Run("a pay-as-you-go account", func(t *testing.T) {
 		channel := insert(t, 1)
-		success, message, detail := query(t, channel, map[string]string{
+		cashReplies := map[string]string{
 			zhipuQuotaPath:        `{"code":200,"msg":"操作成功","data":{"limits":[],"level":""},"success":true}`,
 			zhipuSubscriptionPath: `{"code":200,"msg":"操作成功","data":[],"success":true}`,
 			zhipuAccountPath:      `{"code":200,"msg":"操作成功","data":{"availableBalance":73.000000000},"success":true}`,
-		})
+		}
+		success, message, detail := query(t, channel, cashReplies)
 		require.True(t, success, message)
 		assert.JSONEq(t, `{"amount":73,"currency":"CNY","unlimited":false,"windows":[]}`, detail)
 		assert.InDelta(t, 10.0, storedGapsChannel(t, channel.Id).Balance, 1e-9, "CNY converts at the exchange rate setting")
+		success, message, detail = query(t, channel, with(cashReplies, map[string]string{zhipuQuotaPath: ""}))
+		require.True(t, success, message)
+		assert.JSONEq(t, `{"amount":73,"currency":"CNY","unlimited":false,"windows":[]}`, detail)
+		success, _, _ = query(t, channel, map[string]string{})
+		assert.False(t, success)
+		stored := storedGapsChannel(t, channel.Id).GetBalanceDetail()
+		assert.True(t, stored.BalanceUnknown)
+		require.NotNil(t, stored.Amount)
+		assert.Equal(t, 73.0, *stored.Amount)
 	})
 
 	t.Run("a rejected key keeps the last result", func(t *testing.T) {
@@ -345,7 +359,51 @@ func TestZhipuGLMChannelBalance(t *testing.T) {
 		require.NoError(t, common.Unmarshal([]byte(storedDetail(t, channel.Id)), &stored))
 		assert.Len(t, stored.Windows, 2)
 		assert.Len(t, stored.Subscriptions, 1)
+		assert.True(t, stored.BalanceUnknown)
 		assert.Contains(t, stored.Error, "身份验证失败")
+	})
+
+	t.Run("a percentage-only quota stays a percentage", func(t *testing.T) {
+		channel := insert(t, 1)
+		quota := with(zhipuPlanReplies, map[string]string{
+			zhipuQuotaPath: `{"success":true,"data":{"limits":[{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":32}]}}`,
+		})
+		success, message, _ := query(t, channel, quota)
+		require.True(t, success, message)
+		detail := storedGapsChannel(t, channel.Id).GetBalanceDetail()
+		require.Len(t, detail.Windows, 1)
+		assert.Equal(t, "%", detail.Windows[0].Unit)
+		assert.Equal(t, 32.0, detail.Windows[0].Used)
+		assert.Equal(t, 100.0, detail.Windows[0].Limit)
+		assert.Nil(t, detail.Amount)
+	})
+
+	t.Run("an active plan with unreadable quota cannot be disabled as unfunded", func(t *testing.T) {
+		for _, limits := range []string{`[]`, `null`, `[{"usage":2000,"currentValue":2}]`} {
+			channel := insert(t, 1)
+			quota := with(zhipuPlanReplies, map[string]string{
+				zhipuQuotaPath: `{"success":true,"data":{"limits":` + limits + `}}`,
+			})
+			replies.Store(&quota)
+			updateBalanceInRun(storedGapsChannel(t, channel.Id))
+			stored := storedGapsChannel(t, channel.Id)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+			detail := stored.GetBalanceDetail()
+			require.NotNil(t, detail)
+			assert.True(t, detail.BalanceUnknown)
+			assert.NotEmpty(t, detail.Error)
+			assert.Nil(t, detail.Amount)
+			require.Len(t, detail.Subscriptions, 1)
+			assert.Zero(t, stored.BalanceUpdatedTime)
+		}
+	})
+
+	t.Run("a balance that could not be stored cannot trigger a disable", func(t *testing.T) {
+		channel := &model.Channel{Id: -1, Key: "zhipu-key"}
+		replies.Store(&zhipuPlanReplies)
+		result, err := updateZhipuGLMBalance(channel)
+		require.Error(t, err)
+		assert.Nil(t, result.Detail)
 	})
 
 	t.Run("a part that fails keeps its last value", func(t *testing.T) {

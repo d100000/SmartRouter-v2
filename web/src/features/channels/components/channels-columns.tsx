@@ -477,6 +477,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     remainingFull = '-'
     remainingDisplay = '-'
   } else if (
+    detail?.balance_unknown ||
     detail?.unlimited ||
     ownCurrency ||
     (detail?.amount == null && usedPercent !== null)
@@ -613,7 +614,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   let remainingBadgeVariant: StatusBadgeProps['variant'] = variant
   if (channel.type === 57 || isInferenceChannel) {
     remainingBadgeVariant = 'info'
-  } else if (isUpdating || !balanceQueryable) {
+  } else if (isUpdating || !balanceQueryable || detail?.balance_unknown) {
     remainingBadgeVariant = 'neutral'
   } else if (glmPlanUnread) {
     remainingBadgeVariant = 'info'

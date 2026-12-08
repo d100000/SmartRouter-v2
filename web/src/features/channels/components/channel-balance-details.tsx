@@ -71,7 +71,11 @@ export function ChannelBalanceDetails(props: ChannelBalanceDetailsProps) {
           {window.unit ? ` ${window.unit}` : ''}
           {' · '}
           {t('Remaining:')}{' '}
-          {formatNumber(Math.max(window.limit - window.used, 0), locale)}
+          {formatNumber(
+            window.remaining ?? Math.max(window.limit - window.used, 0),
+            locale
+          )}
+          {window.unit === '%' ? '%' : ''}
           {window.resetAt ? (
             <>
               {' · '}

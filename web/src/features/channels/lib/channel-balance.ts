@@ -79,6 +79,7 @@ export function formatChannelBalanceSummary(
   usdBalance: number,
   options: CurrencyFormatOptions = {}
 ): string {
+  if (result?.balance_unknown) return i18next.t('Unknown')
   if (result?.unlimited) return i18next.t('Unlimited')
   if (result?.amount != null) {
     return formatChannelBalanceAmount(result.amount, result.currency, options)

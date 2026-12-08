@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +29,8 @@ var zhipuOpenPlatformURL = "https://open.bigmodel.cn"
 const zhipuRequestTimeout = 8 * time.Second
 
 const maxZhipuResponseBytes = 256 << 10
+
+const zhipuQuotaEndpoint = "/api/monitor/usage/quota/limit"
 
 // zhipuTimeZone is Beijing time, in which the open platform reports dates.
 var zhipuTimeZone = time.FixedZone("CST", 8*60*60)
@@ -77,7 +80,11 @@ func getZhipuAccountData[T any](channel *model.Channel, key string, path string)
 	if err != nil {
 		return envelope.Data, err
 	}
-	request.Header.Set("Authorization", "Bearer "+key)
+	if path == zhipuQuotaEndpoint {
+		request.Header.Set("Authorization", key)
+	} else {
+		request.Header.Set("Authorization", "Bearer "+key)
+	}
 	response, err := sendChannelRequest(channel, request)
 	if err != nil {
 		return envelope.Data, err
@@ -107,28 +114,46 @@ func getZhipuAccountData[T any](channel *model.Channel, key string, path string)
 func queryZhipuQuotaWindows(channel *model.Channel, key string) ([]jsplugin.BalanceWindow, error) {
 	data, err := getZhipuAccountData[struct {
 		Limits []struct {
-			Type          string  `json:"type"`
-			Unit          int     `json:"unit"`
-			Number        int     `json:"number"`
-			Usage         float64 `json:"usage"`
-			CurrentValue  float64 `json:"currentValue"`
-			NextResetTime int64   `json:"nextResetTime"`
+			Type          string   `json:"type"`
+			Unit          int      `json:"unit"`
+			Number        int      `json:"number"`
+			Usage         float64  `json:"usage"`
+			CurrentValue  *float64 `json:"currentValue"`
+			Remaining     *float64 `json:"remaining"`
+			Percentage    *float64 `json:"percentage"`
+			NextResetTime int64    `json:"nextResetTime"`
 		} `json:"limits"`
-	}](channel, key, "/api/monitor/usage/quota/limit")
+	}](channel, key, zhipuQuotaEndpoint)
 	if err != nil {
 		return nil, err
 	}
+	if data.Limits == nil {
+		return nil, errors.New("GLM quota report is missing limits")
+	}
 	windows := make([]jsplugin.BalanceWindow, 0, len(data.Limits))
 	for _, limit := range data.Limits {
-		if limit.Usage <= 0 {
+		if strings.TrimSpace(limit.Type) == "" {
 			continue
 		}
-		windows = append(windows, jsplugin.BalanceWindow{
+		window := jsplugin.BalanceWindow{
 			Name:    zhipuQuotaWindowName(limit.Type, limit.Unit, limit.Number),
-			Used:    limit.CurrentValue,
-			Limit:   limit.Usage,
 			ResetAt: limit.NextResetTime / 1000,
-		})
+		}
+		switch {
+		case limit.Usage > 0 && limit.CurrentValue != nil && *limit.CurrentValue >= 0:
+			window.Used, window.Limit = *limit.CurrentValue, limit.Usage
+			if limit.Remaining != nil && *limit.Remaining >= 0 {
+				window.Remaining = limit.Remaining
+			}
+		case limit.Percentage != nil && *limit.Percentage >= 0 && *limit.Percentage <= 100:
+			window.Used, window.Limit, window.Unit = *limit.Percentage, 100, "%"
+		default:
+			continue
+		}
+		windows = append(windows, window)
+	}
+	if len(data.Limits) > 0 && len(windows) == 0 {
+		return nil, errors.New("GLM quota report has no readable windows")
 	}
 	return windows, nil
 }
@@ -161,7 +186,7 @@ func zhipuQuotaWindowName(limitType string, unit int, number int) jsplugin.Local
 		period = [3]string{fmt.Sprintf("%d-month ", number), fmt.Sprintf("%d 个月", number), fmt.Sprintf("%d 個月", number)}
 	default:
 		raw := fmt.Sprintf(" (%d × unit %d)", number, unit)
-		return jsplugin.LocalizedText{"en": strings.ToUpper(subject[0][:1]) + subject[0][1:] + raw, "zh": subject[1] + raw, "zh-TW": subject[2] + raw}
+		return jsplugin.LocalizedText{"en": subject[0] + raw, "zh": subject[1] + raw, "zh-TW": subject[2] + raw}
 	}
 	return jsplugin.LocalizedText{"en": period[0] + subject[0], "zh": period[1] + subject[1], "zh-TW": period[2] + subject[2]}
 }
@@ -181,6 +206,9 @@ func queryZhipuSubscriptions(channel *model.Channel, key string) ([]model.Channe
 	}](channel, key, "/api/biz/subscription/list")
 	if err != nil {
 		return nil, err
+	}
+	if data == nil {
+		return nil, errors.New("GLM subscription report is missing the subscription list")
 	}
 	subscriptions := make([]model.ChannelSubscription, 0, len(data))
 	for _, item := range data {
@@ -236,31 +264,32 @@ func updateZhipuGLMBalance(channel *model.Channel) (channelBalanceResult, error)
 	windows, quotaErr := queryZhipuQuotaWindows(channel, key)
 	subscriptions, subscriptionErr := queryZhipuSubscriptions(channel, key)
 	account, accountErr := queryZhipuAccountBalance(channel, key)
-	hasPlan := len(windows) > 0
-	// A plan whose quota could not be read makes the query fail rather than
-	// fall back to the pay-as-you-go balance, which an update of all balances
-	// would take for a used-up channel.
-	planUnread := quotaErr != nil && (subscriptionErr != nil || slices.ContainsFunc(subscriptions, func(subscription model.ChannelSubscription) bool {
+	activePlan := slices.ContainsFunc(subscriptions, func(subscription model.ChannelSubscription) bool {
 		return subscription.Status == "VALID"
-	}))
-	if !hasPlan && (planUnread || accountErr != nil) {
-		err := quotaErr
-		if err == nil {
-			err = accountErr
+	})
+	// Accounts without a subscription can still report their cash balance
+	// when the Coding Plan quota endpoint is unavailable.
+	useCash := len(windows) == 0 && subscriptionErr == nil && !activePlan
+	balance := jsplugin.BalanceResult{Windows: windows}
+	var queryErr error
+	switch {
+	case useCash:
+		queryErr = accountErr
+		if accountErr == nil {
+			balance.Amount, balance.Currency = &account.Amount, account.Currency
 		}
-		err = fmt.Errorf("%s", balanceErrorText(err, key))
-		return channelBalanceResult{Detail: recordBuiltinBalance(channel, channelBalanceResult{}, err)}, err
+	case quotaErr != nil:
+		queryErr = quotaErr
+	case len(windows) == 0:
+		queryErr = errors.New("GLM plan quota is unavailable")
 	}
-	for _, partErr := range []error{subscriptionErr, accountErr} {
-		if partErr != nil {
+	for _, partErr := range []error{quotaErr, subscriptionErr, accountErr} {
+		if partErr != nil && partErr != queryErr {
 			common.SysLog(common.LogText("Zhipu account query partly failed: channel_id=%d, error=%s", channel.Id, balanceErrorText(partErr, key)))
 		}
 	}
-
-	balance := jsplugin.BalanceResult{Windows: windows}
-	if !hasPlan {
-		amount := account.Amount
-		balance.Amount, balance.Currency = &amount, account.Currency
+	if queryErr != nil {
+		queryErr = errors.New(balanceErrorText(queryErr, key))
 	}
 	var usdBalance *float64
 	if converted, ok := service.PluginBalanceUSD(balance); ok {
@@ -268,14 +297,24 @@ func updateZhipuGLMBalance(channel *model.Channel) (channelBalanceResult, error)
 	}
 	detail, err := model.UpdateChannelBalanceDetail(channel.Id, func(stored *model.ChannelBalanceDetail) (*model.ChannelBalanceDetail, *float64) {
 		next := &model.ChannelBalanceDetail{BalanceResult: balance, Subscriptions: subscriptions}
-		if hasPlan && accountErr == nil {
+		if !useCash && accountErr == nil {
 			next.AccountBalance = &account
 		}
+		if queryErr != nil {
+			next.BalanceUnknown, next.Error = true, queryErr.Error()
+		}
 		if stored != nil {
+			if next.BalanceUnknown && accountErr != nil {
+				next.Amount, next.Currency = stored.Amount, stored.Currency
+			}
+			// Keep the previous windows beside the failure and last good time.
+			if !useCash && next.BalanceUnknown {
+				next.Windows = stored.Windows
+			}
 			if subscriptionErr != nil {
 				next.Subscriptions = stored.Subscriptions
 			}
-			if hasPlan && accountErr != nil {
+			if !useCash && accountErr != nil {
 				next.AccountBalance = stored.AccountBalance
 			}
 		}
@@ -283,9 +322,10 @@ func updateZhipuGLMBalance(channel *model.Channel) (channelBalanceResult, error)
 	})
 	if err != nil {
 		common.SysError(common.LogText("failed to store balance detail: channel_id=%d, error=%v", channel.Id, err))
+		return channelBalanceResult{}, err
 	}
 	if usdBalance != nil {
 		channel.Balance, channel.BalanceUpdatedTime = *usdBalance, common.GetTimestamp()
 	}
-	return channelBalanceResult{Balance: channel.Balance, Detail: detail}, nil
+	return channelBalanceResult{Balance: channel.Balance, Detail: detail}, queryErr
 }

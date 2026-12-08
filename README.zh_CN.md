@@ -17,7 +17,7 @@
   <a href="./LICENSE"><img src="./assets/readme/license.svg" alt="AGPL-3.0 license"></a>
 </p>
 
-**最近更新 2026-12-07**：供应商免审上线（指定了可上线分组的供应商保存渠道后自动测试，通过即上线）、供应商自行暂停和恢复渠道并调整优先级、供应商可上线分组、渠道管理页查看智谱 GLM 套餐和剩余积分 · [更新日志](#sr-changelog) · [全部提交](https://github.com/d100000/SmartRouter-v2/commits/main/)
+**最近更新 2026-12-08**　供应商渠道发布可在重启后继续，分组变更按最新授权执行。智谱 GLM 余额刷新保留有效套餐并显示上游剩余积分。 · [更新日志](#sr-changelog) · [全部提交](https://github.com/d100000/SmartRouter-v2/commits/main/)
 
 <p>
   <a href="#sr-start"><img src="./assets/readme/quick-start.svg" alt="快速开始"></a>
@@ -270,6 +270,11 @@ SUPPLIER_CREDENTIAL_ACTIVE_KEY=v1
 ## 更新日志
 
 按日期倒序，只列出使用时能感受到的变化；完整记录见[提交历史](https://github.com/d100000/SmartRouter-v2/commits/main/)。
+
+### 2026-12-08
+
+- 供应商渠道测试通过后，重启可继续上线。发布和编辑渠道分组时会复核当前授权，工作台也支持符合长度限制的中文分组名。
+- 智谱 GLM 有效套餐暂时查不到额度时，批量刷新会保留渠道。余额详情优先显示智谱返回的剩余积分。
 
 ### 2026-12-07
 

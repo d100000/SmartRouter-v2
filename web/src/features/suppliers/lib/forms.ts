@@ -23,9 +23,8 @@ import {
   SUPPLIER_PASSWORD_MIN_LENGTH,
 } from '@/lib/password-policy'
 
-// Group names are stored as one comma-separated value of at most 64 bytes.
-const groupNamesFit = (value: string[]) =>
-  new TextEncoder().encode(value.join(',')).length <= 64
+// Match the API's 64 Unicode code point limit, including the separators.
+const groupNamesFit = (value: string[]) => [...value.join(',')].length <= 64
 
 export const supplierChannelSchema = z.object({
   name: z.string().trim().min(1, 'Name is required').max(100),

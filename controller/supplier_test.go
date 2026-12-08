@@ -323,6 +323,31 @@ func TestSupplierOnboardingUploadReviewAndClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, candidates, 1, "only the disabled channel leaves routing")
 	assert.Equal(t, createdID, candidates[0].Id)
+
+	t.Run("recover tested publications without one blocked draft starving another", func(t *testing.T) {
+		// Both test results survived a restart. The first draft's target is no
+		// longer allowed; the second can be published without another probe.
+		for channelID, groups := range map[int]string{id: "default", createdID: "vip"} {
+			require.NoError(t, model.DB.Model(&model.SupplierChannelDraft{}).Where("channel_id = ?", channelID).
+				Updates(map[string]any{"status": model.SupplierDraftReady, "publish_groups": groups, "name": "Recovered channel"}).Error)
+		}
+		cursor := recoverSupplierPublications(0, 1)
+		cursor = recoverSupplierPublications(cursor, 1)
+		recovered, err := model.GetChannelById(createdID, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Recovered channel", recovered.Name)
+		blocked, err := model.GetChannelById(id, false)
+		require.NoError(t, err)
+		assert.NotEqual(t, "Recovered channel", blocked.Name)
+
+		require.NoError(t, model.DB.Model(&model.SupplierChannelDraft{}).Where("channel_id = ?", id).Update("publish_groups", "vip").Error)
+		cursor = recoverSupplierPublications(cursor, 1)
+		recoverSupplierPublications(cursor, 1)
+		recovered, err = model.GetChannelById(id, false)
+		require.NoError(t, err)
+		assert.Equal(t, "Recovered channel", recovered.Name)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, recovered.Status)
+	})
 }
 
 func TestChannelRPMListMatchesAdmissionWindow(t *testing.T) {
@@ -1147,6 +1172,36 @@ func TestSupplierIsolationReadModelsAndLimitUpdates(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ready.Config.BudgetReady)
 		assert.EqualValues(t, 100, ready.Config.TPM)
+	})
+	t.Run("pause and priority require explicit values", func(t *testing.T) {
+		channel := &channels[1]
+		require.NoError(t, model.DB.Model(channel).Updates(map[string]any{"supplier_paused": true, "supplier_priority": 7, "priority": 7}).Error)
+		path := fmt.Sprintf("/api/supplier/channels/%d", channel.Id)
+		for _, tc := range []struct {
+			method, route, body string
+			handler             gin.HandlerFunc
+		}{
+			{http.MethodPost, "/status", "{}", SetSupplierChannelPaused},
+			{http.MethodPost, "/status", `{"paused":null}`, SetSupplierChannelPaused},
+			{http.MethodPut, "/priority", "{}", SetSupplierChannelPriority},
+			{http.MethodPut, "/priority", `{"priority":null}`, SetSupplierChannelPriority},
+		} {
+			response := supplierTestRequest(tc.method, path+tc.route, tc.body, channel.OwnerSupplierID, channel.Id, tc.handler)
+			require.Contains(t, response.Body.String(), `"success":false`, "%s %s", tc.route, tc.body)
+		}
+		stored, err := model.GetChannelById(channel.Id, false)
+		require.NoError(t, err)
+		assert.True(t, stored.SupplierPaused)
+		assert.EqualValues(t, 7, stored.SupplierPriority)
+
+		resumed := supplierTestRequest(http.MethodPost, path+"/status", `{"paused":false}`, channel.OwnerSupplierID, channel.Id, SetSupplierChannelPaused)
+		require.Contains(t, resumed.Body.String(), `"success":true`)
+		ranked := supplierTestRequest(http.MethodPut, path+"/priority", `{"priority":0}`, channel.OwnerSupplierID, channel.Id, SetSupplierChannelPriority)
+		require.Contains(t, ranked.Body.String(), `"success":true`)
+		stored, err = model.GetChannelById(channel.Id, false)
+		require.NoError(t, err)
+		assert.False(t, stored.SupplierPaused)
+		assert.Zero(t, stored.SupplierPriority)
 	})
 }
 

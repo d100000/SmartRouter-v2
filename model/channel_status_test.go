@@ -725,11 +725,19 @@ func TestChannelWriteTransactionsDatabaseMatrix(t *testing.T) {
 				var stored SupplierAccount
 				require.NoError(t, DB.First(&stored, "supplier_id = ?", account.SupplierID).Error)
 				assert.Empty(t, stored.AllowedGroups, "a refused narrowing is rolled back")
+				staleEdit := Channel{Id: channel.Id, Group: "vip"}
 				require.NoError(t, restrict(`["default"]`))
 
 				const refused = "Select only groups this supplier may be published to."
+				assert.EqualError(t, staleEdit.Update(), refused, "a generic edit uses the current account restriction")
+				platform := Channel{Name: "also-tagged", Models: "other-model", Group: "original", Tag: &tag, Status: common.ChannelStatusEnabled}
+				require.NoError(t, platform.Insert())
 				assert.EqualError(t, EditChannelByTag(tag, nil, nil, nil, common.GetPointer("default,vip"), nil, nil, nil, nil), refused)
+				require.Len(t, channelAbilities(t, platform.Id), 1)
+				assert.Equal(t, "original", channelAbilities(t, platform.Id)[0].Group)
 				require.NoError(t, EditChannelByTag(tag, nil, nil, nil, common.GetPointer("default"), nil, nil, nil, nil))
+				require.Len(t, channelAbilities(t, platform.Id), 1)
+				assert.Equal(t, "default", channelAbilities(t, platform.Id)[0].Group)
 				var current Channel
 				require.NoError(t, DB.First(&current, channel.Id).Error)
 				revision := SupplierChannelRevision(&current, &SupplierChannelDraft{})
@@ -752,6 +760,9 @@ func TestChannelWriteTransactionsDatabaseMatrix(t *testing.T) {
 				draft := SupplierChannelDraft{SupplierID: account.SupplierID, Type: constant.ChannelTypeOpenAI, Name: "self-publish", BaseURL: "https://upstream.example", Secret: secret, Models: "passed-model,failed-model", PublishGroups: "vip"}
 				channel, err := SaveSupplierChannelDraft(&draft, 1, 0)
 				require.NoError(t, err)
+				var queued SupplierChannelDraft
+				require.NoError(t, DB.First(&queued, channel.Id).Error)
+				assert.Equal(t, "pending", queued.ValidationStatus(), "a saved auto-publishing draft is recoverable before its first probe")
 				pass := func(version int64) {
 					require.NoError(t, DB.Model(&SupplierChannelDraft{}).Where("channel_id = ? AND version = ?", channel.Id, version).Updates(map[string]any{"status": SupplierDraftReady, "tested_models": "passed-model"}).Error)
 				}
@@ -770,6 +781,9 @@ func TestChannelWriteTransactionsDatabaseMatrix(t *testing.T) {
 				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 1)
 				require.NoError(t, err)
 				require.True(t, published)
+				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 1)
+				require.NoError(t, err)
+				assert.False(t, published, "a second worker must not publish or disconnect sessions again")
 				stored := live()
 				assert.True(t, stored.SupplierValidated)
 				assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
@@ -802,9 +816,36 @@ func TestChannelWriteTransactionsDatabaseMatrix(t *testing.T) {
 				assert.False(t, published, "a draft that names no groups waits for an administrator")
 
 				require.NoError(t, DB.Model(&SupplierChannelDraft{}).Where("channel_id = ? AND version = ?", channel.Id, 2).Update("publish_groups", "vip").Error)
-				published, err = PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 2)
+				t.Run("automatic publication rechecks manual review under the account lock", func(t *testing.T) {
+					// Restore manual review just before publication reads the locked
+					// account, after any preflight read outside the commit transaction.
+					revoked := false
+					const callback = "test:switch_to_manual_publication"
+					require.NoError(t, DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+						if _, inTransaction := tx.Statement.ConnPool.(gorm.TxCommitter); !inTransaction || tx.Statement.Schema == nil || tx.Statement.Schema.Name != "SupplierAccount" || revoked {
+							return
+						}
+						revoked = true
+						tx.AddError(tx.Session(&gorm.Session{NewDB: true}).Model(&SupplierAccount{}).Where("supplier_id = ?", account.SupplierID).Update("allowed_groups", "").Error)
+					}))
+					t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove(callback)) })
+					result, err := PublishTestedSupplierChannelDraft(channel.Id, account.SupplierID, 2)
+					require.NoError(t, err)
+					assert.True(t, revoked)
+					assert.False(t, result)
+					assert.Equal(t, "self-publish", live().Name)
+				})
+				// Routing can change after the test began. Publication returns the
+				// groups replaced at commit, including the newly opened default group.
+				require.NoError(t, DB.Model(&SupplierAccount{}).Where("supplier_id = ?", account.SupplierID).Update("allowed_groups", account.AllowedGroups).Error)
+				require.NoError(t, DB.First(&next, channel.Id).Error)
+				stored = live()
+				require.NoError(t, UpdateSupplierChannelRouting(channel.Id, account.SupplierID, SupplierChannelRevision(&stored, &next), SupplierChannelRouting{Groups: []string{"vip", "default"}, Weight: 6}))
+				publication, err := PublishTestedSupplierChannelDraftWithGroups(channel.Id, account.SupplierID, 2)
 				require.NoError(t, err)
-				require.True(t, published)
+				require.NotNil(t, publication)
+				assert.Equal(t, []string{"vip", "default"}, publication.PreviousGroups)
+				assert.Equal(t, []string{"vip"}, publication.Groups)
 				stored = live()
 				assert.Equal(t, "self-publish-2", stored.Name)
 				assert.Equal(t, "vip", stored.Group)

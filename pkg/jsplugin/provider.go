@@ -1955,11 +1955,13 @@ type BalanceResult struct {
 // BalanceWindow is one quota window: what is used of the limit in unit, and
 // when it resets in unix seconds, 0 when the vendor does not say.
 type BalanceWindow struct {
-	Name    LocalizedText `json:"name"`
-	Used    float64       `json:"used"`
-	Limit   float64       `json:"limit"`
-	Unit    string        `json:"unit,omitempty"`
-	ResetAt int64         `json:"resetAt,omitempty"`
+	Name  LocalizedText `json:"name"`
+	Used  float64       `json:"used"`
+	Limit float64       `json:"limit"`
+	// Some built-in providers round each counter independently.
+	Remaining *float64 `json:"remaining,omitempty"`
+	Unit      string   `json:"unit,omitempty"`
+	ResetAt   int64    `json:"resetAt,omitempty"`
 }
 
 // balanceContext is the ctx of the balance hooks.

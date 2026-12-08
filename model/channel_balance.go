@@ -17,6 +17,7 @@ const channelBalanceDetailKey = "balance_detail"
 type ChannelBalanceDetail struct {
 	jsplugin.BalanceResult
 	Error          string                          `json:"error,omitempty"`
+	BalanceUnknown bool                            `json:"balance_unknown,omitempty"`
 	Keys           map[string]ChannelBalanceDetail `json:"keys,omitempty"`
 	Subscriptions  []ChannelSubscription           `json:"subscriptions,omitempty"`
 	AccountBalance *ChannelAccountBalance          `json:"account_balance,omitempty"`

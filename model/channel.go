@@ -894,9 +894,28 @@ func (channel *Channel) UpdateWithKey(updateKey func(*Channel) error) error {
 		if _, err := upstreamFingerprintSecret(tx); err != nil {
 			return err
 		}
+		// Account edits lock the supplier before its channels. Read the owner
+		// first and verify it against the locked channel before applying a group.
+		var groupAccount SupplierAccount
+		if channel.Group != "" {
+			var owner Channel
+			if err := tx.Select("owner_supplier_id", "group").First(&owner, channel.Id).Error; err != nil {
+				return err
+			}
+			if owner.OwnerSupplierID != "" && owner.Group != channel.Group {
+				err := lockForUpdate(tx).Select("supplier_id", "allowed_groups").First(&groupAccount, "supplier_id = ?", owner.OwnerSupplierID).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+			}
+		}
 		var existing Channel
 		if err := lockForUpdate(tx).First(&existing, "id = ?", channel.Id).Error; err != nil {
 			return err
+		}
+		if existing.OwnerSupplierID != "" && channel.Group != "" && channel.Group != existing.Group &&
+			(groupAccount.SupplierID != existing.OwnerSupplierID || !groupAccount.AllowsGroups(channel.GetGroups())) {
+			return common.NewMessage("Select only groups this supplier may be published to.")
 		}
 		if existing.OwnerSupplierID != "" && channel.OwnerSupplierID != "" && channel.OwnerSupplierID != existing.OwnerSupplierID {
 			return errors.New("supplier channel ownership cannot be transferred")
@@ -1576,17 +1595,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			query = query.Where("owner_supplier_id IS NULL OR owner_supplier_id = ?", "")
 		}
 		if updateData.Group != "" {
-			// A tag-wide group change must respect every tagged supplier's restriction.
-			var accounts []SupplierAccount
-			owners := query.Session(&gorm.Session{}).Select("owner_supplier_id").Where("owner_supplier_id <> ?", "")
-			if err := tx.Where("supplier_id IN (?)", owners).Find(&accounts).Error; err != nil {
-				return err
-			}
-			for i := range accounts {
-				if !accounts[i].AllowsGroups(updateData.GetGroups()) {
-					return common.NewMessage("Select only groups this supplier may be published to.")
-				}
-			}
+			return editTaggedChannelGroups(tx, query, &updateData)
 		}
 		if err := query.Updates(updateData).Error; err != nil {
 			return err
@@ -1610,6 +1619,48 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	}
 	invalidateRoutingMetadata()
 	BumpSyncTopic(SyncTopicChannels)
+	return nil
+}
+
+// Lock suppliers before channels, matching SaveSupplierAccount. Freeze the
+// target IDs so a channel tagged during the edit cannot join an unchecked write.
+func editTaggedChannelGroups(tx, tagged *gorm.DB, changes *Channel) error {
+	owners := tagged.Session(&gorm.Session{}).Select("owner_supplier_id").Where("owner_supplier_id <> ?", "")
+	var accounts []SupplierAccount
+	if err := lockForUpdate(tx).Select("supplier_id", "allowed_groups").Where("supplier_id IN (?)", owners).Order("supplier_id").Find(&accounts).Error; err != nil {
+		return err
+	}
+	allowed := make(map[string]bool, len(accounts))
+	groups := changes.GetGroups()
+	for i := range accounts {
+		allowed[accounts[i].SupplierID] = accounts[i].AllowsGroups(groups)
+	}
+
+	var targets []Channel
+	if err := lockForUpdate(tagged.Session(&gorm.Session{})).Select("id", "owner_supplier_id").Order("id").Find(&targets).Error; err != nil {
+		return err
+	}
+	ids := make([]int, 0, len(targets))
+	for _, target := range targets {
+		if target.OwnerSupplierID != "" && !allowed[target.OwnerSupplierID] {
+			return common.NewMessage("Select only groups this supplier may be published to.")
+		}
+		ids = append(ids, target.Id)
+	}
+	for batch := range slices.Chunk(ids, 500) {
+		if err := tx.Model(&Channel{}).Where("id IN ?", batch).Updates(changes).Error; err != nil {
+			return err
+		}
+		var updated []Channel
+		if err := lockForUpdate(tx).Omit("key", "upstream_credential_snapshot_data").Where("id IN ?", batch).Find(&updated).Error; err != nil {
+			return err
+		}
+		for i := range updated {
+			if err := updated[i].UpdateAbilities(tx); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

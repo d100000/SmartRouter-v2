@@ -55,7 +55,11 @@ import { SupplyOverviewPanel } from '../components/overview'
 import { SupplierEditor } from '../components/supplier-editor'
 import { SupplyFilters } from '../components/supply-filters'
 import { SupplierWorkspace } from '../index'
-import { supplierAccountSchema, supplierChannelSchema } from '../lib/forms'
+import {
+  supplierAccountSchema,
+  supplierChannelSchema,
+  supplierRoutingSchema,
+} from '../lib/forms'
 import {
   channelLimitsSchema,
   limitsFormValues,
@@ -1380,6 +1384,16 @@ it('accepts optional output ceilings and zero procurement cost while enforcing A
   ]) {
     expect(
       supplierChannelSchema.safeParse({ ...values, ...invalid }).success
+    ).toBe(false)
+  }
+})
+
+it('counts Unicode code points and commas in supplier and admin routing groups', () => {
+  const groups = ['组'.repeat(31), '🌍'.repeat(32)]
+  for (const schema of [supplierChannelSchema, supplierRoutingSchema]) {
+    expect(schema.shape.groups.safeParse(groups).success).toBe(true)
+    expect(
+      schema.shape.groups.safeParse([`${groups[0]}组`, groups[1]]).success
     ).toBe(false)
   }
 })

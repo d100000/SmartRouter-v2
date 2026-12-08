@@ -16,7 +16,7 @@ Self-hosted AI gateway and LLM router built on new-api · adaptive multi-channel
   <a href="./LICENSE"><img src="./assets/readme/license.svg" alt="AGPL-3.0 license"></a>
 </p>
 
-**Latest update 2026-12-07**: suppliers publish without review (with publishable groups set, saving a channel starts a test and a passed test goes live), suppliers pause, resume and rank their own channels, publishable groups for suppliers, Zhipu GLM plans and credits on the channel page · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
+**Latest update 2026-12-08** Supplier channel publication resumes after a restart and uses current group permissions. GLM balance refreshes preserve active plans and show the remaining credits reported by Zhipu. · [Changelog](#sr-changelog) · [All commits](https://github.com/d100000/SmartRouter-v2/commits/main/)
 
 [Features](#sr-purpose) · [Quick start](#sr-start) · [Routing](#sr-routing) · [Suppliers](#sr-suppliers) · [Channel limits](#sr-channel-limits) · [Configuration](#sr-config) · [Changelog](#sr-changelog) · [FAQ](#sr-faq) · [Development](#sr-development) · [Contributing](#sr-contributing) · [Upstream and license](#sr-upstream)
 
@@ -263,6 +263,11 @@ Supplier permissions, limits and recovery rules are defined in the [channel supp
 ## Changelog
 
 Newest first, limited to changes you notice when using the gateway. The full record is the [commit history](https://github.com/d100000/SmartRouter-v2/commits/main/).
+
+### 2026-12-08
+
+- Supplier channels that pass testing can finish publication after a restart. Publication and group edits check current permissions. The workbench accepts Chinese group names within the character limit.
+- A GLM channel with an active plan stays enabled when quota windows are temporarily unavailable. Balance details use the remaining credits reported by Zhipu when available.
 
 ### 2026-12-07
 

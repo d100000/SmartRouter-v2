@@ -92,6 +92,7 @@ const glmPlanDetail: ChannelBalanceDetail = {
       name: { en: 'Weekly credits', zh: '每周积分' },
       used: 284,
       limit: 10000,
+      remaining: 9715,
       resetAt: 1_797_214_378,
     },
   ],
@@ -294,7 +295,7 @@ test('a GLM plan shows its fullest credit window, and the hover lists the credit
 
   expect(
     await screen.findByText(
-      /^Weekly credits: 284 \/ 10,000 · Remaining: 9,716 · Reset at:/
+      /^Weekly credits: 284 \/ 10,000 · Remaining: 9,715 · Reset at:/
     )
   ).toBeVisible()
   expect(
@@ -307,6 +308,18 @@ test('a GLM plan shows its fullest credit window, and the hover lists the credit
     )
   ).toBeVisible()
   expect(screen.getByText('Pay-as-you-go balance: CN¥0')).toBeVisible()
+})
+
+test('an unreadable quota shows Unknown even with a previous credit window', async () => {
+  renderCell(
+    providerChannel(26, 'glm-coding-plan', {
+      ...glmPlanDetail,
+      balance_unknown: true,
+      error: 'GLM plan quota is unavailable',
+    })
+  )
+  expect(await screen.findByText('Unknown')).toBeInTheDocument()
+  expect(screen.queryByText('3% used')).not.toBeInTheDocument()
 })
 
 test('an unpaid GLM renewal due within 7 days is flagged on the badge and in the hover', async () => {

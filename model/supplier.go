@@ -302,6 +302,14 @@ func SaveSupplierChannelDraft(draft *SupplierChannelDraft, userID int, expected 
 		if !account.AllowsTemplate(draft.Template(), strings.Split(draft.Models, ",")) {
 			return errors.New("supplier model or template is not authorized")
 		}
+		if draft.PublishGroups != "" {
+			if len(account.Groups()) == 0 || !account.AllowsGroups(strings.Split(draft.PublishGroups, ",")) {
+				return common.NewMessage("Select only groups this supplier may be published to.")
+			}
+			// Saving and queueing are one write. The worker can resume even if
+			// the process exits before the request starts its probe.
+			status = SupplierDraftQueued
+		}
 		if draft.ChannelID == 0 {
 			var count int64
 			closed := tx.Model(&SupplierChannelDraft{}).Select("channel_id").Where("supplier_id = ? AND status = ?", draft.SupplierID, SupplierDraftClosed)
@@ -443,8 +451,34 @@ func (routing SupplierChannelRouting) Validate() error {
 }
 
 func PublishSupplierChannelDraft(channelID int, owner string, version int64, revision string, models []string, routing SupplierChannelRouting) error {
+	_, err := publishSupplierChannelDraft(channelID, owner, version, revision, models, &routing)
+	return err
+}
+
+// SupplierChannelPublication records the groups actually replaced by a
+// committed publication so existing connections can be reconciled after commit.
+type SupplierChannelPublication struct {
+	PreviousGroups []string
+	Groups         []string
+}
+
+// PublishTestedSupplierChannelDraft reports whether this call published the draft.
+func PublishTestedSupplierChannelDraft(channelID int, owner string, version int64) (bool, error) {
+	publication, err := PublishTestedSupplierChannelDraftWithGroups(channelID, owner, version)
+	return publication != nil, err
+}
+
+// PublishTestedSupplierChannelDraftWithGroups uses the supplier's saved
+// selection and the current channel priority and weight. A nil result leaves
+// manual-review drafts and already-published versions alone.
+func PublishTestedSupplierChannelDraftWithGroups(channelID int, owner string, version int64) (*SupplierChannelPublication, error) {
+	return publishSupplierChannelDraft(channelID, owner, version, "", nil, nil)
+}
+
+func publishSupplierChannelDraft(channelID int, owner string, version int64, revision string, models []string, reviewedRouting *SupplierChannelRouting) (*SupplierChannelPublication, error) {
 	upstreamCredentialWriteMutex.Lock()
 	defer upstreamCredentialWriteMutex.Unlock()
+	var publication *SupplierChannelPublication
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if _, err := upstreamFingerprintSecret(tx); err != nil {
 			return err
@@ -461,7 +495,21 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 		if err := lockForUpdate(tx).First(&draft, "channel_id = ? AND supplier_id = ? AND version = ?", channelID, owner, version).Error; err != nil {
 			return err
 		}
-		if channel.SupplierVersion != version || draft.Status != SupplierDraftReady || draft.TestOnly || SupplierChannelRevision(&channel, &draft) != revision {
+		var routing SupplierChannelRouting
+		testedModels := strings.Split(draft.TestedModels, ",")
+		if reviewedRouting == nil {
+			if draft.Status == "validated" || draft.PublishGroups == "" || !account.SupplyEnabled || len(account.Groups()) == 0 {
+				return nil
+			}
+			models = testedModels
+			routing = SupplierChannelRouting{Groups: strings.Split(draft.PublishGroups, ","), Priority: channel.SupplierPriority, Weight: uint(channel.GetWeight())}
+		} else {
+			routing = *reviewedRouting
+			if SupplierChannelRevision(&channel, &draft) != revision {
+				return common.NewMessage("Conflict: the resource was updated. Refresh and try again.")
+			}
+		}
+		if channel.SupplierVersion != version || draft.Status != SupplierDraftReady || draft.TestOnly {
 			return common.NewMessage("Conflict: the resource was updated. Refresh and try again.")
 		}
 		if err := routing.Validate(); err != nil {
@@ -470,7 +518,6 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 		if !account.AllowsGroups(routing.Groups) {
 			return common.NewMessage("Select only groups this supplier may be published to.")
 		}
-		testedModels := strings.Split(draft.TestedModels, ",")
 		for _, name := range models {
 			if !slices.Contains(testedModels, name) {
 				return common.NewMessage("Select only models that passed testing.")
@@ -490,8 +537,11 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 		}
 		channel.Name, channel.Remark = draft.Name, &draft.Remark
 		channel.Models, channel.SupplierValidated = strings.Join(models, ","), true
+		publication = &SupplierChannelPublication{PreviousGroups: channel.GetGroups(), Groups: routing.Groups}
 		channel.Group, channel.Weight = strings.Join(routing.Groups, ","), &routing.Weight
-		channel.Priority, channel.SupplierPriority = &routing.Priority, routing.Priority
+		if reviewedRouting != nil {
+			channel.Priority, channel.SupplierPriority = &routing.Priority, routing.Priority
+		}
 		if channel.CostRatio == nil || channel.CostVersionID == account.DefaultCostVersionID() {
 			channel.CostRatio, channel.CostVersionID = account.CostRatio, account.DefaultCostVersionID()
 		}
@@ -510,41 +560,14 @@ func PublishSupplierChannelDraft(channelID int, owner string, version int64, rev
 		}
 		return tx.Model(&draft).Updates(map[string]any{"status": "validated", "error_code": ""}).Error
 	})
-	if err == nil {
+	if err != nil {
+		return nil, err
+	}
+	if publication != nil {
 		invalidateRoutingMetadata()
 		BumpSyncTopic(SyncTopicChannels)
 	}
-	return err
-}
-
-// PublishTestedSupplierChannelDraft publishes a tested draft to the groups its
-// supplier chose, with every tested model and the channel's current priority
-// and weight. It reports false, and publishes nothing, for a draft that names
-// no groups or an account that no longer names the groups its supplier may
-// use: an administrator publishes those.
-func PublishTestedSupplierChannelDraft(channelID int, owner string, version int64) (bool, error) {
-	account, err := GetSupplierAccount(owner)
-	if err != nil {
-		return false, err
-	}
-	var channel Channel
-	if err := DB.Omit("key").First(&channel, "id = ? AND owner_supplier_id = ?", channelID, owner).Error; err != nil {
-		return false, err
-	}
-	var draft SupplierChannelDraft
-	if err := DB.First(&draft, "channel_id = ? AND supplier_id = ? AND version = ?", channelID, owner, version).Error; err != nil {
-		return false, err
-	}
-	if draft.PublishGroups == "" || len(account.Groups()) == 0 {
-		return false, nil
-	}
-	routing := SupplierChannelRouting{Groups: strings.Split(draft.PublishGroups, ","), Priority: channel.GetPriority(), Weight: uint(channel.GetWeight())}
-	// Publication checks the revision again under its locks, so a change made
-	// since these reads leaves the draft tested and unpublished.
-	if err := PublishSupplierChannelDraft(channelID, owner, version, SupplierChannelRevision(&channel, &draft), strings.Split(draft.TestedModels, ","), routing); err != nil {
-		return false, err
-	}
-	return true, nil
+	return publication, nil
 }
 
 func UpdateSupplierChannelRouting(id int, owner, revision string, routing SupplierChannelRouting) error {
