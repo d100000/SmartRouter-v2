@@ -20,8 +20,6 @@ import { queryOptions } from '@tanstack/react-query'
 import { z } from 'zod'
 
 // The custom project's releases are independent of the upstream updater.
-export const PROJECT_REPOSITORY_URL =
-  'https://github.com/d100000/SmartRouter-v2'
 const PROJECT_API_URL = 'https://api.github.com/repos/d100000/SmartRouter-v2'
 const REFRESH_INTERVAL = 60 * 60 * 1000
 
@@ -42,7 +40,6 @@ type ProjectVersionInfo = {
   kind: 'release' | 'commit'
   version: string
   date: string
-  url: string
 }
 
 export async function fetchProjectVersion(
@@ -81,7 +78,6 @@ export async function fetchProjectVersion(
         kind: 'release',
         version: latest.tag_name,
         date: latest.published_at,
-        url: `${PROJECT_REPOSITORY_URL}/releases/tag/${encodeURIComponent(latest.tag_name)}`,
       }
     }
 
@@ -99,7 +95,6 @@ export async function fetchProjectVersion(
       kind: 'commit',
       version: commit.sha.slice(0, 7),
       date: commit.commit.committer.date,
-      url: `${PROJECT_REPOSITORY_URL}/commit/${commit.sha}`,
     }
   } finally {
     clearTimeout(timeout)
@@ -108,7 +103,7 @@ export async function fetchProjectVersion(
 }
 
 export const projectVersionQueryOptions = queryOptions({
-  queryKey: ['project-version', PROJECT_REPOSITORY_URL],
+  queryKey: ['project-version', PROJECT_API_URL],
   queryFn: ({ signal }) => fetchProjectVersion(signal),
   staleTime: REFRESH_INTERVAL,
   gcTime: 24 * REFRESH_INTERVAL,

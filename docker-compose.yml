@@ -2,7 +2,7 @@
 # 
 # Quick Start:
 #   1. docker-compose up -d
-#   2. Access at http://localhost:3000
+#   2. Access at http://localhost:14334 or http://localhost:3000
 #
 # Using MySQL instead of PostgreSQL:
 #   1. Comment out the postgres service and SQL_DSN line 15
@@ -24,6 +24,7 @@ services:
     command: --log-dir /app/logs
     ports:
       - "3000:3000"
+      - "14334:3000"
     volumes:
       - ./data:/data
       - ./logs:/app/logs

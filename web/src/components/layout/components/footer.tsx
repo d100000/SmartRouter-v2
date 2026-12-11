@@ -129,14 +129,12 @@ function ProjectAttribution(props: { currentYear: number; inline?: boolean }) {
   const content = (
     <span className='text-muted-foreground/45'>
       &copy; {props.currentYear}{' '}
-      <a
-        href='https://github.com/QuantumNous/new-api'
-        target='_blank'
-        rel='noopener noreferrer'
-        className='text-foreground/70 hover:text-foreground font-medium transition-colors'
+      <span
+        title='https://github.com/QuantumNous/new-api'
+        className='text-foreground/70 font-medium'
       >
         {t('New API')}
-      </a>
+      </span>
       . {t(NEW_API_FOOTER_ATTRIBUTION_KEY)}
     </span>
   )

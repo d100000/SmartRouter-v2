@@ -23,7 +23,7 @@ import { IconGithub } from '@/assets/brand-icons/icon-github'
 import { formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import { PROJECT_REPOSITORY_URL, projectVersionQueryOptions } from './query'
+import { projectVersionQueryOptions } from './query'
 
 function VersionDate(props: { value?: string }) {
   if (!props.value || !Number.isFinite(Date.parse(props.value))) return null
@@ -73,13 +73,7 @@ export function ProjectVersion(props: { className?: string }) {
         <span className='min-w-0 font-mono break-all'>{currentVersion}</span>{' '}
         <VersionDate value={import.meta.env.VITE_PROJECT_VERSION_DATE} />
       </span>
-      <a
-        href={latest?.url ?? PROJECT_REPOSITORY_URL}
-        target='_blank'
-        rel='noopener noreferrer'
-        title={t('View project on GitHub')}
-        className='hover:text-foreground focus-visible:ring-ring flex min-h-6 min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 rounded-sm focus-visible:ring-2 focus-visible:outline-none'
-      >
+      <span className='flex min-h-6 min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1'>
         <IconGithub aria-hidden='true' className='size-3.5 shrink-0' />
         <span>{latestLabel}</span>{' '}
         {latest && (
@@ -90,7 +84,7 @@ export function ProjectVersion(props: { className?: string }) {
             <VersionDate value={latest.date} />
           </>
         )}
-      </a>
+      </span>
     </div>
   )
 }

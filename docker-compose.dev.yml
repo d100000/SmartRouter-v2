@@ -4,6 +4,7 @@
 #   1. docker compose -f docker-compose.dev.yml up -d
 #   2. make dev-web
 #   3. Open http://localhost:5173 (Rsbuild dev server, API auto-proxied to :3000)
+#      The backend is also available at http://localhost:14334.
 #
 # Rebuild backend after Go code changes:
 #   docker compose -f docker-compose.dev.yml up -d --build new-api
@@ -26,6 +27,7 @@ services:
     stop_grace_period: 150s
     ports:
       - "3000:3000"
+      - "14334:3000"
     volumes:
       - dev_data:/data
     environment:
